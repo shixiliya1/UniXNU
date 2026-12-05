@@ -881,6 +881,35 @@ UfsQueryReadAttr (
 
 STATIC
 EFI_STATUS
+UfsQueryWriteAttr (
+  IN SHENG_UFS_CTX  *Ctx,
+  IN UINT8          Idn,
+  IN UINT32         Val
+  )
+{
+  UINT8       *Ucd = Ctx->DmaVirt + SHENG_UFS_UCD_OFF;
+  UINT8       *Rsp = Ctx->DmaVirt + SHENG_UFS_RSP_OFF;
+  EFI_STATUS  Status;
+
+  ZeroMem (Ucd, 0x410U);
+  Ucd[0]  = 0x16U;
+  Ucd[3]  = 1U;
+  Ucd[5]  = 0x81U;  /* Standard Write Request */
+  Ucd[12] = 0x04U;  /* Write Attribute */
+  Ucd[13] = Idn;
+  PutBe32 (Ucd + 20, Val);
+  Status  = UfsSubmitSlot0 (Ctx, 0U, 0U, 500U);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  if ((Rsp[0] != 0x36U) || (Rsp[6] != 0U)) {
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
 UfsScsiCmd (
   IN SHENG_UFS_CTX  *Ctx,
   IN UINT8          Lun,
@@ -1126,6 +1155,29 @@ ShengSwitchViaRawUfs (
       AsciiSPrint (mHyperOsDiag, sizeof (mHyperOsDiag), "lun=%u st=%r m=%x", (UINT32)Ctx.Lun, Status, *FoundMask);
       goto Done;
     }
+  }
+
+  if (*FoundMask == SHENG_LUN_MASK_ALL) {
+    UINT32  BootLun = 0U;
+
+    if (EFI_ERROR (UfsQueryReadAttr (&Ctx, 0x00U, &BootLun))) {
+      BootLun = 0U;
+    }
+    if ((BootLun & 0xFFU) != 1U) {
+      Status = UfsQueryWriteAttr (&Ctx, 0x00U, 1U);
+      if (EFI_ERROR (Status)) {
+        UINT8  *Rsp = Ctx.DmaVirt + SHENG_UFS_RSP_OFF;
+        AsciiSPrint (mHyperOsDiag, sizeof (mHyperOsDiag), "blunw=%x st=%r r=%02x%02x", BootLun, Status, Rsp[0], Rsp[6]);
+        goto Done;
+      }
+      Status = UfsQueryReadAttr (&Ctx, 0x00U, &BootLun);
+      if (EFI_ERROR (Status) || ((BootLun & 0xFFU) != 1U)) {
+        AsciiSPrint (mHyperOsDiag, sizeof (mHyperOsDiag), "blunv=%x st=%r", BootLun, Status);
+        Status = EFI_ERROR (Status) ? Status : EFI_DEVICE_ERROR;
+        goto Done;
+      }
+    }
+    UniXNULog ("ufs: bBootLunEn -> %u", BootLun & 0xFFU);
   }
 
   Status = (*FoundMask == SHENG_LUN_MASK_ALL) ? EFI_SUCCESS : EFI_NOT_FOUND;
