@@ -203,7 +203,8 @@ typedef enum {
   UniXNUActionReset,
   UniXNUActionShutdown,
   UniXNUActionExit,
-  UniXNUActionTools
+  UniXNUActionTools,
+  UniXNUActionHyperOS
 } UNIXNU_ACTION;
 
 typedef struct {
@@ -664,6 +665,16 @@ UniXNUMenuConfirm (
   IN  UNIXNU_UI      *Ui,
   IN  UNIXNU_ENTRY   *Entry,
   OUT UINTN      *Choice
+  );
+
+VOID
+ShengClearRebootReason (
+  VOID
+  );
+
+EFI_STATUS
+UniXNUBootHyperOS (
+  VOID
   );
 
 #endif
