@@ -19,6 +19,7 @@ RunAction (
   switch (Entry->Action) {
     case UniXNUActionReset:
       UniXNULog ("action: reset");
+      ShengClearRebootReason ();
       gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
       break;
     case UniXNUActionShutdown:
@@ -28,6 +29,9 @@ RunAction (
     case UniXNUActionExit:
       UniXNULog ("action: exit");
       return EFI_SUCCESS;
+    case UniXNUActionHyperOS:
+      UniXNULog ("action: hyperos");
+      return UniXNUBootHyperOS ();
     default:
       break;
   }

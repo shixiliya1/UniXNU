@@ -1150,6 +1150,8 @@ AddEntry (
       Entry->Action = UniXNUActionExit;
     } else if (AsciiStrCmp (Action, "tools") == 0) {
       Entry->Action = UniXNUActionTools;
+    } else if (AsciiStrCmp (Action, "hyperos") == 0) {
+      Entry->Action = UniXNUActionHyperOS;
     } else {
       ConfigError (Config, "%a: unknown action '%a'", Origin, Action);
     }
@@ -1622,6 +1624,62 @@ UniXNUConfigLoad (
       Entry->Title  = AllocateCopyPool (sizeof (L"Return to firmware"), L"Return to firmware");
       Entry->Type   = UniXNUEntryAction;
       Entry->Action = UniXNUActionExit;
+    }
+  }
+
+  //
+  // Dual-boot convenience: when an XNU payload is present without an explicit
+  // HyperOS action, prepend "HyperOS (Android)" as the 5-second default and
+  // label the primary XNU entry "macOS 27".
+  //
+  {
+    BOOLEAN  HasXnu;
+    BOOLEAN  HasHyperOS;
+    UINTN    Idx;
+
+    HasXnu     = FALSE;
+    HasHyperOS = FALSE;
+    for (Idx = 0; Idx < Config->EntryCount; Idx++) {
+      if (Config->Entries[Idx].Type == UniXNUEntryXnu) {
+        HasXnu = TRUE;
+      }
+      if ((Config->Entries[Idx].Type == UniXNUEntryAction) &&
+          (Config->Entries[Idx].Action == UniXNUActionHyperOS))
+      {
+        HasHyperOS = TRUE;
+      }
+    }
+
+    if (HasXnu && !HasHyperOS) {
+      UNIXNU_ENTRY  *NewSlot;
+      UINTN         OldCount;
+
+      for (Idx = 0; Idx < Config->EntryCount; Idx++) {
+        if ((Config->Entries[Idx].Type == UniXNUEntryXnu) &&
+            (Config->Entries[Idx].Id != NULL) &&
+            (AsciiStrCmp (Config->Entries[Idx].Id, "xnu") == 0) &&
+            (Config->Entries[Idx].Title != NULL) &&
+            (StrCmp (Config->Entries[Idx].Title, L"Boot") == 0))
+        {
+          FreePool (Config->Entries[Idx].Title);
+          Config->Entries[Idx].Title = AllocateCopyPool (sizeof (L"macOS 27"), L"macOS 27");
+        }
+      }
+
+      OldCount = Config->EntryCount;
+      NewSlot  = GrowArray ((VOID **)&Config->Entries, &Config->EntryCount, sizeof (UNIXNU_ENTRY));
+      if (NewSlot != NULL) {
+        for (Idx = OldCount; Idx > 0; Idx--) {
+          CopyMem (&Config->Entries[Idx], &Config->Entries[Idx - 1], sizeof (UNIXNU_ENTRY));
+        }
+        ZeroMem (&Config->Entries[0], sizeof (UNIXNU_ENTRY));
+        Config->Entries[0].Id     = AsciiDup ("hyperos");
+        Config->Entries[0].Title  = AllocateCopyPool (sizeof (L"HyperOS (Android)"), L"HyperOS (Android)");
+        Config->Entries[0].Type   = UniXNUEntryAction;
+        Config->Entries[0].Action = UniXNUActionHyperOS;
+        Config->DefaultIndex      = 0;
+        Config->Timeout           = 5;
+      }
     }
   }
 

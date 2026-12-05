@@ -24,6 +24,8 @@
   Logo.c
   Main.c
   Menu.c
+  ShengGptSwitch.h
+  ShengSlotSwitch.c
   Slice.c
   Toml.c
   Ui.c
