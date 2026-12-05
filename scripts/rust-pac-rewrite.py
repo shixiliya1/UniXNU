@@ -441,7 +441,7 @@ def verify_tail_call_br(
     if cur < sym_start:
         if 0 <= tracked <= 7:
             return 'leaf_arg'
-        if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 17:
+        if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 28 and tracked != 18:
             return 'outlined_tail_call'
     return None
 

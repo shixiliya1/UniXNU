@@ -127,6 +127,7 @@ for label, tc_insns, sname in [
     ('bl_ret', [enc_bl(base, base + 0x100), enc_mov_x(1, 0), enc_br(1)], '_tc_bl'),
     ('leaf_arg', [enc_br(0)], '_tc_leaf'),
     ('outlined', [enc_mov_x(0, 21), enc_br(8)], '_OUTLINED_FUNCTION_1'),
+    ('outlined_callee_saved', [enc_mov_x(0, 21), enc_br(23)], '_OUTLINED_FUNCTION_37'),
 ]:
     buf, syms, secs = make_env(tc_insns, sym_name=sname)
     c = mod.rewrite_image_bytes(buf, syms, {1}, 0x1000, 0x3000, 0, 0, secs)
