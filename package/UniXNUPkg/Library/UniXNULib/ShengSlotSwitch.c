@@ -84,7 +84,7 @@ MmioWrite32 (
 #define SHENG_UFS_HC_BASE          0x01D84000ULL
 #define SHENG_SMMU_BASE            0x15000000ULL
 #define SHENG_UFS_STREAM_ID        0x0060U
-#define SHENG_UFS_FATAL_STATUS     0x00070400U
+#define SHENG_UFS_FATAL_STATUS     0x00071880U
 #define SHENG_UFS_DMA_PAGES        32U
 #define SHENG_UFS_UCD_OFF          0x1000ULL
 #define SHENG_UFS_RSP_OFF          0x1200ULL
@@ -97,6 +97,16 @@ MmioWrite32 (
 #define SHENG_LUN_MASK_SDC         (1U << 2)
 #define SHENG_LUN_MASK_SDE         (1U << 3)
 #define SHENG_LUN_MASK_ALL         0x0FU
+
+STATIC CHAR8  mHyperOsDiag[80];
+
+CONST CHAR8 *
+UniXNUHyperOsLastDiag (
+  VOID
+  )
+{
+  return mHyperOsDiag;
+}
 
 STATIC
 UINT64
@@ -755,6 +765,8 @@ UfsSubmitSlot0 (
   UINT64  DatPa = Ctx->DmaPhys + SHENG_UFS_DATA_OFF;
   UINT32  *Prdt = (UINT32 *)(Ctx->DmaVirt + SHENG_UFS_PRDT_OFF);
   UINT32  I;
+  UINT32  Ocs;
+  BOOLEAN Completed;
 
   if (((MmioRead32 (SHENG_UFS_HC_BASE + 0x58U) & 1U) != 0U) ||
       ((MmioRead32 (SHENG_UFS_HC_BASE + 0x20U) & SHENG_UFS_FATAL_STATUS) != 0U))
@@ -787,11 +799,26 @@ UfsSubmitSlot0 (
   MmioWrite32 (SHENG_UFS_HC_BASE + 0x58U, 1U);
   MemoryFence ();
 
-  if (!UfsWaitReg (0x58U, 1U, 0U, TimeoutMs)) {
+  Ocs       = 0x0FU;
+  Completed = FALSE;
+  for (I = 0; I < TimeoutMs * 100U; I++) {
+    if ((MmioRead32 (SHENG_UFS_HC_BASE + 0x20U) & SHENG_UFS_FATAL_STATUS) != 0U) {
+      return EFI_DEVICE_ERROR;
+    }
+    if ((MmioRead32 (SHENG_UFS_HC_BASE + 0x58U) & 1U) == 0U) {
+      ShengCacheIvac (Ctx->DmaVirt, 64U);
+      Ocs = Utrd[2] & 0xFFU;
+      if (Ocs != 0x0FU) {
+        Completed = TRUE;
+        break;
+      }
+    }
+    gBS->Stall (10);
+  }
+  if (!Completed) {
     return EFI_TIMEOUT;
   }
-  ShengCacheIvac (Ctx->DmaVirt, 64U);
-  if ((Utrd[2] & 0xFFU) != 0U) {
+  if (Ocs != 0U) {
     return EFI_DEVICE_ERROR;
   }
   ShengCacheIvac (Ctx->DmaVirt + SHENG_UFS_RSP_OFF, 512U);
@@ -972,21 +999,31 @@ ShengSwitchViaRawUfs (
   SHENG_UFS_CTX         Ctx;
   UINT32                Power;
   UINT32                I;
+  UINT32                Hce;
+  UINT32                Hcs;
+  UINT32                Db;
+  UINT32                IsVal;
+  BOOLEAN               QueueStarted;
 
-  DmaPhys = 0xFFFFFFFFULL;
-  Status  = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, SHENG_UFS_DMA_PAGES, &DmaPhys);
+  QueueStarted = FALSE;
+  DmaPhys      = 0xFFFFFFFFULL;
+  Status       = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, SHENG_UFS_DMA_PAGES, &DmaPhys);
   if (EFI_ERROR (Status)) {
     return Status;
   }
   ZeroMem ((VOID *)(UINTN)DmaPhys, SHENG_UFS_DMA_PAGES * EFI_PAGE_SIZE);
   ShengCacheCivac ((VOID *)(UINTN)DmaPhys, SHENG_UFS_DMA_PAGES * EFI_PAGE_SIZE);
 
-  if (((MmioRead32 (SHENG_UFS_HC_BASE + 0x34U) & 1U) == 0U) ||
-      ((MmioRead32 (SHENG_UFS_HC_BASE + 0x30U) & 0x0FU) != 0x0FU) ||
-      (MmioRead32 (SHENG_UFS_HC_BASE + 0x58U) != 0U) ||
-      (MmioRead32 (SHENG_UFS_HC_BASE + 0x78U) != 0U) ||
-      ((MmioRead32 (SHENG_UFS_HC_BASE + 0x20U) & SHENG_UFS_FATAL_STATUS) != 0U))
+  Hce   = MmioRead32 (SHENG_UFS_HC_BASE + 0x34U);
+  Hcs   = MmioRead32 (SHENG_UFS_HC_BASE + 0x30U);
+  Db    = MmioRead32 (SHENG_UFS_HC_BASE + 0x58U) | MmioRead32 (SHENG_UFS_HC_BASE + 0x78U);
+  IsVal = MmioRead32 (SHENG_UFS_HC_BASE + 0x20U);
+  if (((Hce & 1U) == 0U) ||
+      ((Hcs & 0x0FU) != 0x0FU) ||
+      (Db != 0U) ||
+      ((IsVal & SHENG_UFS_FATAL_STATUS) != 0U))
   {
+    AsciiSPrint (mHyperOsDiag, sizeof (mHyperOsDiag), "pre hce=%x hcs=%x db=%x is=%x", Hce, Hcs, Db, IsVal);
     Status = EFI_NOT_READY;
     goto Done;
   }
@@ -994,11 +1031,19 @@ ShengSwitchViaRawUfs (
   MmioWrite32 (SHENG_UFS_HC_BASE + 0x24U, 0U);
   MmioWrite32 (SHENG_UFS_HC_BASE + 0x60U, 0U);
   if (!UfsWaitReg (0x60U, 1U, 0U, 100U)) {
+    AsciiSPrint (mHyperOsDiag, sizeof (mHyperOsDiag), "stop rsr=%x", MmioRead32 (SHENG_UFS_HC_BASE + 0x60U));
     Status = EFI_TIMEOUT;
     goto Done;
   }
 
   if (!ShengUfsBypassSmmu ((UINT64)DmaPhys, (UINT64)SHENG_UFS_DMA_PAGES * EFI_PAGE_SIZE)) {
+    AsciiSPrint (
+      mHyperOsDiag,
+      sizeof (mHyperOsDiag),
+      "smmu id0=%x id1=%x",
+      MmioRead32 (SHENG_SMMU_BASE + 0x20U),
+      MmioRead32 (SHENG_SMMU_BASE + 0x24U)
+      );
     Status = EFI_DEVICE_ERROR;
     goto Done;
   }
@@ -1006,8 +1051,16 @@ ShengSwitchViaRawUfs (
   MmioWrite32 (SHENG_UFS_HC_BASE + 0x50U, (UINT32)DmaPhys);
   MmioWrite32 (SHENG_UFS_HC_BASE + 0x54U, (UINT32)(DmaPhys >> 32));
   MmioWrite32 (SHENG_UFS_HC_BASE + 0x20U, MmioRead32 (SHENG_UFS_HC_BASE + 0x20U));
+  QueueStarted = TRUE;
   MmioWrite32 (SHENG_UFS_HC_BASE + 0x60U, 1U);
   if (!UfsWaitReg (0x60U, 1U, 1U, 100U) || !UfsWaitReg (0x30U, 3U, 3U, 100U)) {
+    AsciiSPrint (
+      mHyperOsDiag,
+      sizeof (mHyperOsDiag),
+      "start rsr=%x hcs=%x",
+      MmioRead32 (SHENG_UFS_HC_BASE + 0x60U),
+      MmioRead32 (SHENG_UFS_HC_BASE + 0x30U)
+      );
     Status = EFI_TIMEOUT;
     goto Done;
   }
@@ -1018,6 +1071,17 @@ ShengSwitchViaRawUfs (
 
   Status = UfsNop (&Ctx);
   if (EFI_ERROR (Status)) {
+    UINT32  *Utrd = (UINT32 *)Ctx.DmaVirt;
+    UINT8   *Rsp  = Ctx.DmaVirt + SHENG_UFS_RSP_OFF;
+    AsciiSPrint (
+      mHyperOsDiag,
+      sizeof (mHyperOsDiag),
+      "nop st=%r ocs=%x r=%02x%02x",
+      Status,
+      Utrd[2] & 0xFFU,
+      Rsp[0],
+      Rsp[6]
+      );
     goto Done;
   }
 
@@ -1027,6 +1091,7 @@ ShengSwitchViaRawUfs (
     UINT8  Ssu[6] = { 0x1BU, 0U, 0U, 0U, 0x10U, 0U };
     Status = UfsScsiCmd (&Ctx, 0xD0U, Ssu, sizeof (Ssu), 0U, 0U, 500U);
     if (EFI_ERROR (Status)) {
+      AsciiSPrint (mHyperOsDiag, sizeof (mHyperOsDiag), "wake pwr=%x st=%r", Power, Status);
       goto Done;
     }
     gBS->Stall (50000);
@@ -1047,6 +1112,7 @@ ShengSwitchViaRawUfs (
       gBS->Stall (10000);
     }
     if (EFI_ERROR (Status)) {
+      AsciiSPrint (mHyperOsDiag, sizeof (mHyperOsDiag), "tur lun=%u st=%r", (UINT32)Ctx.Lun, Status);
       goto Done;
     }
 
@@ -1057,6 +1123,7 @@ ShengSwitchViaRawUfs (
     Ops.Flush = UfsLunFlush;
     Status    = ShengProcessLun (&Ops, WorkBuf, FoundMask);
     if (EFI_ERROR (Status)) {
+      AsciiSPrint (mHyperOsDiag, sizeof (mHyperOsDiag), "lun=%u st=%r m=%x", (UINT32)Ctx.Lun, Status, *FoundMask);
       goto Done;
     }
   }
@@ -1064,7 +1131,9 @@ ShengSwitchViaRawUfs (
   Status = (*FoundMask == SHENG_LUN_MASK_ALL) ? EFI_SUCCESS : EFI_NOT_FOUND;
 
 Done:
-  gBS->FreePages (DmaPhys, SHENG_UFS_DMA_PAGES);
+  if (!QueueStarted) {
+    gBS->FreePages (DmaPhys, SHENG_UFS_DMA_PAGES);
+  }
   return Status;
 }
 
@@ -1082,8 +1151,9 @@ UniXNUBootHyperOS (
   UINT32                FoundMask;
   EFI_STATUS            Status;
 
-  WorkPhys = 0xFFFFFFFFULL;
-  Status   = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, 16U, &WorkPhys);
+  mHyperOsDiag[0] = '\0';
+  WorkPhys        = 0xFFFFFFFFULL;
+  Status          = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, 16U, &WorkPhys);
   if (EFI_ERROR (Status)) {
     return Status;
   }
@@ -1099,7 +1169,10 @@ UniXNUBootHyperOS (
   gBS->FreePages (WorkPhys, 16U);
 
   if (EFI_ERROR (Status) || (FoundMask != SHENG_LUN_MASK_ALL)) {
-    UniXNULog ("hyperos: slot switch failed status=%r mask=0x%x", Status, FoundMask);
+    if (mHyperOsDiag[0] == '\0') {
+      AsciiSPrint (mHyperOsDiag, sizeof (mHyperOsDiag), "mask=%x", FoundMask);
+    }
+    UniXNULog ("hyperos: slot switch failed status=%r mask=0x%x diag=%a", Status, FoundMask, mHyperOsDiag);
     return EFI_ERROR (Status) ? Status : EFI_NOT_FOUND;
   }
 

@@ -163,7 +163,13 @@ UniXNURun (
     // The payload returned or failed: back to the menu, without the
     // countdown so a broken default cannot loop on a machine with input.
     //
-    UnicodeSPrint (Ui.Notice, sizeof (Ui.Notice), L"'%s' returned: %r", Entry->Title, Status);
+    if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionHyperOS) &&
+        (UniXNUHyperOsLastDiag ()[0] != '\0'))
+    {
+      UnicodeSPrint (Ui.Notice, sizeof (Ui.Notice), L"HyperOS: %r (%a)", Status, UniXNUHyperOsLastDiag ());
+    } else {
+      UnicodeSPrint (Ui.Notice, sizeof (Ui.Notice), L"'%s' returned: %r", Entry->Title, Status);
+    }
     UniXNULog ("menu: entry %u returned %r", (UINT32)Index, Status);
     gBS->SetWatchdogTimer (0, 0, 0, NULL);
     Countdown = FALSE;
