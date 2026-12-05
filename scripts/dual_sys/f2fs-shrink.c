@@ -76,8 +76,11 @@ static uint64_t super_blocks(int fd)
         fail("cannot read both F2FS superblocks");
     const unsigned char *s = copies[0] + 1024;
     const unsigned char *t = copies[1] + 1024;
-    /* shortcut: single-device, one segment per section; review other layouts before extending. */
-    if (memcmp(s, t, 3072) || le32(s) != F2FS_MAGIC || le32(s + 16) != 12 ||
+    /* shortcut: single-device, one segment per section; review other layouts before extending.
+     * Linux f2fs_fill_super updates version[256] (bytes 1668..1923) in SB0 when TWRP's kernel
+     * version differs from Android/HyperOS, so compare all other superblock bytes strictly. */
+    if (memcmp(s, t, 1668) || memcmp(s + 1924, t + 1924, 3072 - 1924) ||
+        le32(s) != F2FS_MAGIC || le32(s + 16) != 12 ||
         le32(s + 20) != 9 || le32(s + 24) != 1 ||
         le32(s + 8) + le32(s + 12) != 12 ||
         le32(s + 8) < 9 || le32(s + 8) > 12)
