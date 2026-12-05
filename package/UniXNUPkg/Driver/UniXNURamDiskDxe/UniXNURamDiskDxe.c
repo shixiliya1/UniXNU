@@ -209,6 +209,97 @@ STATIC EFI_BLOCK_IO_PROTOCOL  mBlockIo = {
 };
 
 STATIC
+BOOLEAN
+IsValidPackedHeader (
+  IN CONST UINT8  *Ptr,
+  IN UINTN        Remaining
+  )
+{
+  UINT64  LogicalBytes;
+  UINT32  ChunkSize;
+  UINT32  ChunkCount;
+  UINT64  TableEnd;
+  UINT32  Off0;
+  UINT32  Len0;
+  UINT32  OffLast;
+  UINT32  LenLast;
+
+  if (Remaining < PACKED_HEADER_SIZE || CompareMem (Ptr, "UNXNFAT1", 8) != 0) {
+    return FALSE;
+  }
+
+  LogicalBytes = ReadUnaligned64 ((CONST UINT64 *)(Ptr + 8));
+  ChunkSize    = ReadUnaligned32 ((CONST UINT32 *)(Ptr + 16));
+  ChunkCount   = ReadUnaligned32 ((CONST UINT32 *)(Ptr + 20));
+  if ((ChunkSize != PACKED_CHUNK_SIZE) || (LogicalBytes == 0) ||
+      (LogicalBytes > (1024ULL * 1024 * 1024)) || ((LogicalBytes % RAM_BLOCK_SIZE) != 0) ||
+      (ChunkCount != (UINT32)((LogicalBytes + PACKED_CHUNK_SIZE - 1) / PACKED_CHUNK_SIZE)))
+  {
+    return FALSE;
+  }
+
+  TableEnd = (UINT64)PACKED_HEADER_SIZE + (UINT64)ChunkCount * 8;
+  if (TableEnd > (UINT64)Remaining) {
+    return FALSE;
+  }
+
+  Off0    = ReadUnaligned32 ((CONST UINT32 *)(Ptr + PACKED_HEADER_SIZE));
+  Len0    = ReadUnaligned32 ((CONST UINT32 *)(Ptr + PACKED_HEADER_SIZE + 4));
+  OffLast = ReadUnaligned32 ((CONST UINT32 *)(Ptr + PACKED_HEADER_SIZE + (UINTN)(ChunkCount - 1) * 8));
+  LenLast = ReadUnaligned32 ((CONST UINT32 *)(Ptr + PACKED_HEADER_SIZE + (UINTN)(ChunkCount - 1) * 8 + 4));
+  if ((Off0 < TableEnd) || (Len0 < 8) || ((UINT64)Off0 + Len0 > (UINT64)Remaining) ||
+      (OffLast < TableEnd) || (LenLast < 8) || ((UINT64)OffLast + LenLast > (UINT64)Remaining))
+  {
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+STATIC
+BOOLEAN
+FindPackedPayload (
+  IN  CONST UINT8  *Base,
+  IN  UINTN        Size,
+  OUT UINTN        *OffsetOut
+  )
+{
+  UINTN  Off;
+
+  if (IsValidPackedHeader (Base, Size)) {
+    *OffsetOut = 0;
+    return TRUE;
+  }
+
+  for (Off = 4096; Off + PACKED_HEADER_SIZE <= Size; Off += 4096) {
+    if (IsValidPackedHeader (Base + Off, Size - Off)) {
+      *OffsetOut = Off;
+      return TRUE;
+    }
+  }
+
+  for (Off = 4; Off + PACKED_HEADER_SIZE <= Size; Off += 4) {
+    if ((ReadUnaligned32 ((CONST UINT32 *)(Base + Off)) == 0x4E584E55U) &&
+        IsValidPackedHeader (Base + Off, Size - Off))
+    {
+      *OffsetOut = Off;
+      return TRUE;
+    }
+  }
+
+  for (Off = 1; Off + PACKED_HEADER_SIZE <= Size; Off++) {
+    if ((Base[Off] == 'U') && (Base[Off + 1] == 'N') &&
+        IsValidPackedHeader (Base + Off, Size - Off))
+    {
+      *OffsetOut = Off;
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+STATIC
 VOID
 PublishInitrd (
   IN CONST VOID  *Fdt
@@ -222,6 +313,7 @@ PublishInitrd (
   INT32       EndLength;
   UINT64      Start;
   UINT64      End;
+  UINTN       FoundOffset;
   EFI_HANDLE  Handle;
 
   Chosen = FdtPathOffset (Fdt, "/chosen");
@@ -249,6 +341,21 @@ PublishInitrd (
   mRamBase = (UINT8 *)(UINTN)Start;
   mSourceBytes = (UINTN)(End - Start);
   mLogicalBytes = End - Start;
+  DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: raw initrd 0x%lx-0x%lx (0x%lx B)\n", Start, End, End - Start));
+  FoundOffset = 0;
+  if (FindPackedPayload (mRamBase, mSourceBytes, &FoundOffset)) {
+    if (FoundOffset != 0) {
+      DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: found UNXNFAT1 at +0x%lx\n", (UINT64)FoundOffset));
+      Start += FoundOffset;
+      mRamBase = (UINT8 *)(UINTN)Start;
+      mSourceBytes -= FoundOffset;
+      mLogicalBytes = mSourceBytes;
+    }
+  } else if (mSourceBytes >= 8) {
+    DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: UNXNFAT1 not found (head %08x %08x)\n",
+            ReadUnaligned32 ((CONST UINT32 *)mRamBase),
+            ReadUnaligned32 ((CONST UINT32 *)(mRamBase + 4))));
+  }
   if ((mSourceBytes >= PACKED_HEADER_SIZE) && (CompareMem (mRamBase, "UNXNFAT1", 8) == 0)) {
     UINT32 ChunkSize = ReadUnaligned32 ((CONST UINT32 *)(mRamBase + 16));
     mLogicalBytes = ReadUnaligned64 ((CONST UINT64 *)(mRamBase + 8));
