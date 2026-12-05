@@ -36,6 +36,15 @@ from .util import Error, log, run, sha256_file, tool
 
 MIB = 1 << 20
 CHUNK = 8 * MIB
+PARTITION_RE = re.compile(r'^[A-Za-z0-9._-]{1,35}$')
+
+
+def target_partition(spec):
+    """Return and validate the target GPT partition name from [userdata]."""
+    partition = spec.get('partition', 'userdata')
+    if not isinstance(partition, str) or not PARTITION_RE.fullmatch(partition):
+        raise Error(f'[userdata] partition {partition!r} must be 1..35 characters of [A-Za-z0-9._-]')
+    return partition
 
 
 def paths(ctx):
@@ -87,6 +96,7 @@ def build(ctx, dry_run=False):
     spec = ctx.board.get('userdata')
     if not spec:
         raise Error('board.toml has no [userdata]')
+    partition = target_partition(spec)
     if platform.system() == 'Darwin':
         tool('hdiutil', 'the disk images are attached with macOS hdiutil')
     source = Ipsw(ctx)
@@ -131,9 +141,9 @@ def build(ctx, dry_run=False):
     if len(layout) + len(objects) > 8 or len(layout) > 4 or len(objects) > 4:
         raise Error('the root manifest holds at most 4 windows and 4 data objects')
     total = cursor
-    log(f'userdata: image {total} bytes ({total / 2**30:.2f} GiB) in a partition of {capacity} bytes')
+    log(f'userdata: image {total} bytes ({total / 2**30:.2f} GiB) in partition {partition} of {capacity} bytes')
     if total > capacity:
-        raise Error('the image is larger than the userdata partition')
+        raise Error(f'the image is larger than the {partition} partition')
     for name, dmg in sources:
         log(f'userdata: {name} from {dmg.name}')
     out, image, report = paths(ctx)
@@ -177,7 +187,8 @@ def build(ctx, dry_run=False):
     data = {'image_bytes': total, 'image_sha256': sha256_file(image), 'manifest_sha256': hashlib.sha256(bytes(header)).hexdigest(),
             'windows': [{'name': n, 'offset': o, 'size': s, 'sha256': d.hex()} for n, o, s, d in entries],
             'objects': [{'name': n, 'offset': o, 'size': s, 'sha256': d.hex()} for n, o, s, d in object_entries],
-            'userdata_bytes': capacity, 'flash_command': f'fastboot flash userdata {image}',
+            'partition': partition, 'userdata_bytes': capacity,
+            'flash_command': f'fastboot flash {partition} {image}',
             'source': 'remote' if source.remote else 'local', 'hardware_tested': False}
     report.write_text(json.dumps(data, indent=2) + '\n')
     log(f'userdata: {image}')
