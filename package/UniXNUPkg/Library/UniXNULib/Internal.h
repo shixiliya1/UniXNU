@@ -677,4 +677,9 @@ UniXNUBootHyperOS (
   VOID
   );
 
+CONST CHAR8 *
+UniXNUHyperOsLastDiag (
+  VOID
+  );
+
 #endif
