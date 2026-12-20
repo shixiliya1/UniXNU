@@ -356,4 +356,44 @@ ShengGptUpdateHeaderCrcs (
   ShengWriteLe32 (Header + 16U, HeaderCrc);
 }
 
+STATIC
+inline
+BOOLEAN
+ShengGptRebuildBackupHeader (
+  CONST UINT8  *PriHdr,
+  UINT64       AltLba,
+  UINT64       PartLba,
+  UINT32       NumEntries,
+  UINT32       EntBlocks,
+  UINT8        *BakHdr,
+  UINT64       *OutBakPartLba
+  )
+{
+  UINT64  Gap = (NumEntries == 96U) ? 6ULL : 4ULL;
+  UINT64  BakPartLba;
+  UINT32  I;
+
+  if ((AltLba > Gap) &&
+      (AltLba - Gap >= PartLba + EntBlocks) &&
+      (AltLba - Gap + EntBlocks <= AltLba))
+  {
+    BakPartLba = AltLba - Gap;
+  } else if ((AltLba >= EntBlocks) && (AltLba - EntBlocks >= PartLba + EntBlocks)) {
+    BakPartLba = AltLba - EntBlocks;
+  } else {
+    return FALSE;
+  }
+
+  for (I = 0; I < SHENG_GPT_SECTOR_SIZE; I++) {
+    BakHdr[I] = PriHdr[I];
+  }
+  ShengWriteLe64 (BakHdr + 24U, AltLba);
+  ShengWriteLe64 (BakHdr + 32U, 1ULL);
+  ShengWriteLe64 (BakHdr + 72U, BakPartLba);
+  if (OutBakPartLba != NULL) {
+    *OutBakPartLba = BakPartLba;
+  }
+  return TRUE;
+}
+
 #endif

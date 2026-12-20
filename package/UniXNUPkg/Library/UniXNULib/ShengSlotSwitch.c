@@ -358,12 +358,19 @@ ShengProcessLun (
   UINT32      BakEntCrc;
   UINT32      EntBlocks;
   UINT32      TargetBit;
+  BOOLEAN     BakHdrOk;
+  BOOLEAN     NeedResync;
   BOOLEAN     Changed;
 
   PriHdr     = WorkBuf;
   BakHdr     = WorkBuf + 1U * SHENG_GPT_SECTOR_SIZE;
   Entries    = WorkBuf + 2U * SHENG_GPT_SECTOR_SIZE;       /* up to 4 blocks (16 KiB) */
   BakEntries = WorkBuf + 6U * SHENG_GPT_SECTOR_SIZE;       /* up to 4 blocks (16 KiB) */
+  BakAlt     = 0ULL;
+  BakPartLba = 0ULL;
+  BakNum     = 0U;
+  BakEntCrc  = 0U;
+  NeedResync = FALSE;
 
   Status = Ops->Read (Ops->Ctx, 1ULL, 1U, PriHdr);
   if (EFI_ERROR (Status)) {
@@ -401,27 +408,47 @@ ShengProcessLun (
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  if (!ShengGptValidateHeader (BakHdr, AltLba, &BakAlt, &BakPartLba, &BakNum, &BakEntCrc) ||
-      (BakAlt != 1ULL) || (BakNum != NumEntries) || (BakEntCrc != PriEntCrc))
+  BakHdrOk = ShengGptValidateHeader (BakHdr, AltLba, &BakAlt, &BakPartLba, &BakNum, &BakEntCrc);
+  if (BakHdrOk &&
+      (BakAlt == 1ULL) &&
+      (BakNum == NumEntries) &&
+      (BakPartLba >= PartLba + EntBlocks) &&
+      (BakPartLba + EntBlocks <= AltLba))
   {
-    UniXNULog ("gpt: backup header validation failed (bit 0x%x)", TargetBit);
-    return EFI_COMPROMISED_DATA;
-  }
-  if ((BakPartLba < PartLba + EntBlocks) || (BakPartLba + EntBlocks > AltLba)) {
-    return EFI_COMPROMISED_DATA;
-  }
-
-  Status = Ops->Read (Ops->Ctx, BakPartLba, EntBlocks, BakEntries);
-  if (EFI_ERROR (Status)) {
-    return Status;
-  }
-  if (ShengGptCrc32 (BakEntries, NumEntries * SHENG_GPT_ENTRY_SIZE) != BakEntCrc) {
-    UniXNULog ("gpt: backup entries crc mismatch (bit 0x%x)", TargetBit);
-    return EFI_COMPROMISED_DATA;
+    if (BakEntCrc != PriEntCrc) {
+      UniXNULog (
+        "gpt: bit 0x%x backup ecrc 0x%08x != primary 0x%08x (resyncing)",
+        TargetBit,
+        BakEntCrc,
+        PriEntCrc
+        );
+      NeedResync = TRUE;
+    } else {
+      Status = Ops->Read (Ops->Ctx, BakPartLba, EntBlocks, BakEntries);
+      if (EFI_ERROR (Status) ||
+          (ShengGptCrc32 (BakEntries, NumEntries * SHENG_GPT_ENTRY_SIZE) != BakEntCrc))
+      {
+        UniXNULog ("gpt: bit 0x%x backup entries crc mismatch (resyncing)", TargetBit);
+        NeedResync = TRUE;
+      }
+    }
+  } else {
+    UniXNULog (
+      "gpt: bit 0x%x rebuilding backup GPT (my=%lu alt=%lu plba=%lu nent=%u)",
+      TargetBit,
+      ShengReadLe64 (BakHdr + 24U),
+      ShengReadLe64 (BakHdr + 32U),
+      ShengReadLe64 (BakHdr + 72U),
+      ShengReadLe32 (BakHdr + 80U)
+      );
+    if (!ShengGptRebuildBackupHeader (PriHdr, AltLba, PartLba, NumEntries, EntBlocks, BakHdr, &BakPartLba)) {
+      return EFI_COMPROMISED_DATA;
+    }
+    NeedResync = TRUE;
   }
 
   Changed = ShengGptSwitchEntriesToSlotA (Entries, NumEntries);
-  if (Changed) {
+  if (Changed || NeedResync) {
     UINT8  *Verify = WorkBuf + 10U * SHENG_GPT_SECTOR_SIZE;
 
     ShengGptUpdateHeaderCrcs (PriHdr, Entries, NumEntries);
@@ -464,7 +491,19 @@ ShengProcessLun (
       UniXNULog ("gpt: readback entries mismatch (bit 0x%x)", TargetBit);
       return EFI_DEVICE_ERROR;
     }
-    UniXNULog ("gpt: updated bit 0x%x to slot A (alt=%lu)", TargetBit, AltLba);
+    Status = Ops->Read (Ops->Ctx, AltLba, 1U, Verify);
+    if (EFI_ERROR (Status) ||
+        (CompareMem (Verify, BakHdr, SHENG_GPT_SECTOR_SIZE) != 0))
+    {
+      UniXNULog ("gpt: readback backup header mismatch (bit 0x%x)", TargetBit);
+      return EFI_DEVICE_ERROR;
+    }
+    UniXNULog (
+      "gpt: %a bit 0x%x for slot A (alt=%lu)",
+      Changed ? "updated" : "resynced backup",
+      TargetBit,
+      AltLba
+      );
   } else {
     UniXNULog ("gpt: bit 0x%x already slot A", TargetBit);
   }
