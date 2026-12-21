@@ -855,6 +855,13 @@ if not stamp.exists() or stamp.read_text() != identity:
     stamp.write_text(identity)
 PY
 EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_BOOT_PROGRESS=$BOOT_PROGRESS"
+if [ "$XNU_ARCH_STRING" = "arm64e" ] && [ "$(uname -s)" = Darwin ]; then
+  CLANG_DEFS=$(xcrun --sdk "${XNU_SDKROOT:-iphoneos}" clang -arch arm64e -dM -E -x c /dev/null 2>/dev/null || true)
+  case "$CLANG_DEFS" in
+    *"#define __ARM_ARCH_8_2__ "*) ;;
+    *) EXTRA_MAKE_ARGS+=("MACHINE_FLAGS_ARM64_BCM2837=-DARM64_BOARD_CONFIG_BCM2837 -D__ARM_ARCH_8_2__=1") ;;
+  esac
+fi
 make -C .cache/xnu-work "${XNU_BUILD_TARGET:-build}" SDKROOT="${XNU_SDKROOT:-iphoneos}" ARCH_CONFIGS=ARM64 \
   MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \
   ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG="$XNU_ARCH_STRING" LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY \
