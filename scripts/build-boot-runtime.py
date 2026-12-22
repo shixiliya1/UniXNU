@@ -630,6 +630,7 @@ def main():
         music_report = None
         ids_report = None
         airdrop_report = None
+        lockscreen_fp_report = None
         corefp_report = None
         power_bridge_report = None
         session_restorer_report = None
@@ -673,6 +674,16 @@ def main():
             addon = out / 'airdrop-compat-addon.bin'
             candidate.replace(addon)
             (out / 'airdrop-compat.json').write_bytes((airdrop / 'report.json').read_bytes())
+            # macOS: owner loginwindow side-fingerprint lockscreen bridge (/usr/lib/libunixnu_lockscreen_fp.dylib).
+            # Staged here (outside build_fingerprint_runtime) so check-fingerprint-runtime-host.py stays at 6 hashes.
+            lockscreen_fp = work / 'lockscreen-fp'
+            script('lockscreen-fp/build.py', lockscreen_fp, 'macos27', '--pagesize', str(pagesize))
+            lockscreen_fp_report = json.loads((lockscreen_fp / 'report.json').read_text())
+            candidate = work / 'lockscreen-fp-addon.bin'
+            script('addon-add-dir.py', addon, candidate, 'lib', lockscreen_fp / 'lib')
+            addon = out / 'lockscreen-fp-addon.bin'
+            candidate.replace(addon)
+            (out / 'lockscreen-fp.json').write_bytes((lockscreen_fp / 'report.json').read_bytes())
             # macOS: pure-arm64 (non-arm64e) software FairPlay helper daemon (/private/var/ngpu/bin/unixnu-corefp-helper)
             # + LaunchDaemon. Proprietary libCoreFP.so is never bundled by default; helper runs in not_configured state
             # until the user stages local blobs to /private/var/db/unixnu-corefp/lib/ (or sets UNIXNU_COREFP_LOCAL_DIR).
@@ -785,7 +796,8 @@ def main():
         if trust is not None and (request.get('wifi_tool') or bluetooth_report is not None or appsync_report is not None
                                   or apple_auth_report is not None
                                   or absent_report is not None or music_report is not None or ids_report is not None
-                                  or airdrop_report is not None or corefp_report is not None
+                                  or airdrop_report is not None or lockscreen_fp_report is not None
+                                  or corefp_report is not None
                                   or power_bridge_report is not None
                                   or session_restorer_report is not None
                                   or request.get('fingerprint') or request.get('focus_pen')):
