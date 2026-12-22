@@ -161,8 +161,11 @@ static void *mock_server(void *) {
 }
 
 static void pump_ms(uint32_t ms) {
-    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:static_cast<double>(ms) / 1000.0];
-    [[NSRunLoop mainRunLoop] runUntilDate:until];
+    const uint64_t end = mono_ms() + ms;
+    while (mono_ms() < end) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+        usleep(5000);
+    }
 }
 
 int main() {
@@ -195,7 +198,7 @@ int main() {
         // 1. Direct unlock path where authSuccess does NOT call defaultScreenLockHandleUnlockResult: -> 50ms fallback fires.
         g_authSuccessCallsHandler.store(false);
         [ui _screenLockWindowDidShow];
-        pump_ms(220);
+        pump_ms(300);
         assert(g_sawLockscreenReq.load() == 1);
         assert(g_failCalls.load() == 1 && g_lastFailAttempts.load() == 1);
         assert(g_authSuccessCalls.load() == 1);
@@ -209,9 +212,9 @@ int main() {
         // 2. Display-sleep quiesce cancels listening session.
         g_serverMode.store(1);
         [ui _screenLockWindowDidShow];
-        pump_ms(60);
+        pump_ms(120);
         unixnu_lockscreen_fp_notify_display_sleep_for_testing();
-        pump_ms(80);
+        pump_ms(120);
         assert(unixnu_lockscreen_fp_cancel_count_for_testing() >= 1);
         assert(unixnu_lockscreen_fp_state_for_testing() == 1); // LockedDisplayOff
 

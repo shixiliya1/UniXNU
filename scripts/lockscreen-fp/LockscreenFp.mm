@@ -19,6 +19,7 @@
 #import <mach-o/dyld.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/lock.h>
 #import <os/log.h>
 
 #include <errno.h>
@@ -82,6 +83,7 @@ std::atomic<uint32_t> g_authCancelCount{0};
 
 char g_socketPath[sizeof(sockaddr_un::sun_path)] = {0};
 char g_ticketDir[256] = {0};
+os_unfair_lock g_reqLock = OS_UNFAIR_LOCK_INIT;
 char g_activeRequestUUID[64] = {0};
 io_connect_t g_powerConn = IO_OBJECT_NULL;
 io_object_t g_powerNotifier = IO_OBJECT_NULL;
@@ -351,9 +353,14 @@ void cancelActiveSessionLocked(SessionState nextState) {
         shutdown(fd, SHUT_RDWR);
         close(fd);
     }
+    NSString *req = nil;
+    os_unfair_lock_lock(&g_reqLock);
     if (g_activeRequestUUID[0] != '\0') {
-        NSString *req = [NSString stringWithUTF8String:g_activeRequestUUID];
+        req = [NSString stringWithUTF8String:g_activeRequestUUID];
         g_activeRequestUUID[0] = '\0';
+    }
+    os_unfair_lock_unlock(&g_reqLock);
+    if (req.length) {
         sendCancelAsync(req);
     }
 }
@@ -389,7 +396,8 @@ void triggerUnlockOnMain(void) {
             __weak id weakUI = ui;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
                 id stillUI = weakUI;
-                if (stillUI && stillUI == g_activeLockUI && isConsoleLocked()) {
+                if (stillUI && stillUI == g_activeLockUI && isConsoleLocked() &&
+                    g_handleUnlockCalls.load(std::memory_order_acquire) == before) {
                     ((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(stillUI, handleUnlockSel, YES, YES);
                 }
             });
@@ -411,20 +419,26 @@ void runIdentifyLoop(uint64_t epoch) {
     }
 
     NSString *req = [[NSUUID UUID] UUIDString];
+    os_unfair_lock_lock(&g_reqLock);
     strlcpy(g_activeRequestUUID, req.UTF8String, sizeof(g_activeRequestUUID));
+    os_unfair_lock_unlock(&g_reqLock);
     g_state.store(static_cast<int>(SessionState::LockedListening), std::memory_order_release);
 
     NSArray *args = @[@"auth-identify", @"--request", req, @"--mode", @"lockscreen"];
     NSData *payload = [NSJSONSerialization dataWithJSONObject:args options:0 error:nil];
     if (!payload) {
+        os_unfair_lock_lock(&g_reqLock);
         g_activeRequestUUID[0] = '\0';
+        os_unfair_lock_unlock(&g_reqLock);
         return;
     }
 
     const int fd = connectDaemon(65);
     if (fd < 0) {
         if (g_sessionEpoch.load(std::memory_order_acquire) == epoch) {
+            os_unfair_lock_lock(&g_reqLock);
             g_activeRequestUUID[0] = '\0';
+            os_unfair_lock_unlock(&g_reqLock);
             g_state.store(static_cast<int>(SessionState::IdleUnlocked), std::memory_order_release);
         }
         return;
@@ -490,7 +504,9 @@ void runIdentifyLoop(uint64_t epoch) {
     if (g_sessionEpoch.load(std::memory_order_acquire) != epoch) {
         return;
     }
+    os_unfair_lock_lock(&g_reqLock);
     g_activeRequestUUID[0] = '\0';
+    os_unfair_lock_unlock(&g_reqLock);
 
     if (ticket.length) {
         uid_t owner = 0;
