@@ -24,6 +24,7 @@ HARNESS_MM = r"""
 
 #include <assert.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -128,15 +129,15 @@ static void *mock_server(void *) {
     assert(listen(srv, 8) == 0);
     g_serverReady.store(true, std::memory_order_release);
 
-    struct timeval tv{0, 100000};
-    setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
     const char *nonce = "0123456789abcdef0123456789abcdef";
     while (!g_stopServer.load(std::memory_order_acquire)) {
+        struct pollfd pfd{srv, POLLIN, 0};
+        if (poll(&pfd, 1, 50) <= 0) continue;
         int cli = accept(srv, nullptr, nullptr);
         if (cli < 0) continue;
+        struct pollfd cpfd{cli, POLLIN, 0};
         char buf[1024] = {0};
-        ssize_t n = read(cli, buf, sizeof(buf) - 1);
+        ssize_t n = (poll(&cpfd, 1, 200) > 0) ? read(cli, buf, sizeof(buf) - 1) : -1;
         if (n > 0) {
             if (strstr(buf, "auth-cancel")) {
                 g_sawCancelReq.fetch_add(1, std::memory_order_relaxed);
@@ -149,7 +150,9 @@ static void *mock_server(void *) {
                     write_ticket(nonce, "lockscreen", geteuid() >= 500 ? geteuid() : 501, mono_ms() + 8000);
                     send_line(cli, "{\"result\":\"{\\\"ticket\\\":\\\"0123456789abcdef0123456789abcdef\\\"}\"}");
                 } else {
-                    usleep(200000);
+                    for (int k = 0; k < 20 && !g_stopServer.load(std::memory_order_acquire); ++k) {
+                        usleep(10000);
+                    }
                 }
             }
         }
