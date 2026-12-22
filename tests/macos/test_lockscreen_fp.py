@@ -93,6 +93,7 @@ static char g_serverSock[104];
 static char g_ticketDir[256];
 static std::atomic<int> g_serverMode{0}; // 0=mismatch+ticket, 1=hold-until-cancel
 static std::atomic<bool> g_stopServer{false};
+static std::atomic<bool> g_serverReady{false};
 static std::atomic<int> g_sawLockscreenReq{0};
 static std::atomic<int> g_sawCancelReq{0};
 
@@ -125,6 +126,7 @@ static void *mock_server(void *) {
     strlcpy(addr.sun_path, g_serverSock, sizeof(addr.sun_path));
     assert(bind(srv, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
     assert(listen(srv, 8) == 0);
+    g_serverReady.store(true, std::memory_order_release);
 
     struct timeval tv{0, 100000};
     setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -180,6 +182,9 @@ int main() {
 
         pthread_t th;
         assert(pthread_create(&th, nullptr, mock_server, nullptr) == 0);
+        while (!g_serverReady.load(std::memory_order_acquire)) {
+            usleep(1000);
+        }
 
         unixnu_lockscreen_fp_set_ipc_for_testing(g_serverSock, g_ticketDir, myUid, myUid, ownerUid);
         unixnu_lockscreen_fp_set_state_overrides_for_testing(1, 1, 20);
@@ -338,9 +343,16 @@ class LockscreenFpTests(unittest.TestCase):
                 ],
                 check=True,
             )
+            dummy_c = base / "dummy.c"
+            dummy_dylib = base / "dummy.dylib"
+            dummy_c.write_text("void unixnu_dummy(void) {}\n", encoding="utf-8")
+            subprocess.run(
+                ["xcrun", "--sdk", "macosx", "clang", "-isysroot", sdk, "-dynamiclib", str(dummy_c), "-o", str(dummy_dylib)],
+                check=True,
+            )
             env = dict(os.environ)
             env["UNIXNU_LOCKSCREEN_FP_DISABLE"] = "1"
-            env["DYLD_INSERT_LIBRARIES"] = "/tmp/should-be-stripped.dylib"
+            env["DYLD_INSERT_LIBRARIES"] = str(dummy_dylib)
             res = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=30.0)
             self.assertEqual(res.returncode, 0, f"rc={res.returncode}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}")
             self.assertIn("PASS: lockscreen-fp hooks", res.stdout, res.stdout)
