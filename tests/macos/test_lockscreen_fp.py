@@ -56,6 +56,7 @@ static std::atomic<bool> g_authSuccessCallsHandler{false};
 
 @interface LWDefaultScreenLockUI : NSObject
 - (void)_screenLockWindowDidShow;
+- (void)_raiseLockUI;
 - (void)closeAuthAndReset:(id)sender;
 - (void)_lowerLockUI;
 - (void)authSuccess;
@@ -65,6 +66,7 @@ static std::atomic<bool> g_authSuccessCallsHandler{false};
 
 @implementation LWDefaultScreenLockUI
 - (void)_screenLockWindowDidShow {}
+- (void)_raiseLockUI {}
 - (void)closeAuthAndReset:(id)sender { (void)sender; }
 - (void)_lowerLockUI {}
 - (void)authSuccess {
@@ -97,6 +99,7 @@ static std::atomic<bool> g_stopServer{false};
 static std::atomic<bool> g_serverReady{false};
 static std::atomic<int> g_sawLockscreenReq{0};
 static std::atomic<int> g_sawCancelReq{0};
+static std::atomic<int> g_sawConsumeReq{0};
 
 static void write_ticket(const char *nonce, const char *mode, uid_t owner, uint64_t expMs) {
     char path[512];
@@ -142,6 +145,9 @@ static void *mock_server(void *) {
             if (strstr(buf, "auth-cancel")) {
                 g_sawCancelReq.fetch_add(1, std::memory_order_relaxed);
                 send_line(cli, "{\"result\":\"{\\\"cancelled\\\":true}\"}");
+            } else if (strstr(buf, "auth-consume") && strstr(buf, nonce)) {
+                g_sawConsumeReq.fetch_add(1, std::memory_order_relaxed);
+                send_line(cli, "{\"result\":\"{\\\"consumed\\\":true}\"}");
             } else if (strstr(buf, "auth-identify") && strstr(buf, "lockscreen")) {
                 g_sawLockscreenReq.fetch_add(1, std::memory_order_relaxed);
                 if (g_serverMode.load() == 0) {
@@ -226,10 +232,21 @@ int main() {
         pump_ms(60);
         assert(unixnu_lockscreen_fp_state_for_testing() == 0); // IdleUnlocked
 
+        // 4. _raiseLockUI + UID-501 loginwindow ticket consumption via daemon auth-consume.
+        g_serverMode.store(0);
+        unixnu_lockscreen_fp_set_ipc_for_testing(g_serverSock, g_ticketDir, myUid, myUid + 1, ownerUid);
+        unixnu_lockscreen_fp_set_state_overrides_for_testing(1, 1, 20);
+        [ui _raiseLockUI];
+        pump_ms(300);
+        assert(g_sawConsumeReq.load() == 1);
+        assert(g_authSuccessCalls.load() == 2);
+        assert(g_handleUnlockCalls.load() == 2);
+        (void)unlink(tpath);
+
         g_stopServer.store(true, std::memory_order_release);
         pthread_join(th, nullptr);
         rmdir(dir);
-        printf("PASS: lockscreen-fp hooks, unsetenv, mismatch, single-use ticket, fallback unlock, sleep cancel\n");
+        printf("PASS: lockscreen-fp hooks, unsetenv, mismatch, single-use ticket, daemon auth-consume, _raiseLockUI, fallback unlock, sleep cancel\n");
     }
     return 0;
 }

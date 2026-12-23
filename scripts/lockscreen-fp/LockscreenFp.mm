@@ -61,6 +61,7 @@ using VoidOneObjFn = void (*)(id, SEL, id);
 using HandleUnlockFn = void (*)(id, SEL, BOOL, BOOL);
 
 VoidNoArgFn g_origScreenLockDidShow = nullptr;
+VoidNoArgFn g_origRaiseLockUI = nullptr;
 VoidOneObjFn g_origCloseAuthAndReset = nullptr;
 VoidNoArgFn g_origLowerLockUI = nullptr;
 VoidNoArgFn g_origAuthSuccess = nullptr;
@@ -88,6 +89,9 @@ char g_activeRequestUUID[64] = {0};
 io_connect_t g_powerConn = IO_OBJECT_NULL;
 io_object_t g_powerNotifier = IO_OBJECT_NULL;
 IONotificationPortRef g_powerNotifyPort = nullptr;
+io_object_t g_wranglerNotifier = IO_OBJECT_NULL;
+IONotificationPortRef g_wranglerNotifyPort = nullptr;
+dispatch_source_t g_wakeWatchdog = nil;
 
 os_log_t lockFpLog(void) {
     static os_log_t log = nullptr;
@@ -136,7 +140,10 @@ bool isTicketNonceValid(const char *nonce, size_t len) {
     return true;
 }
 
-bool consumeLockscreenTicket(const char *nonce, size_t nonceLen, uid_t expectedOwner) {
+bool consumeLockscreenTicket(const char *nonce, size_t nonceLen, uid_t expectedOwner, int *outErrno) {
+    if (outErrno) {
+        *outErrno = 0;
+    }
     if (!isTicketNonceValid(nonce, nonceLen) || expectedOwner < 500 || expectedOwner >= 65534) {
         return false;
     }
@@ -147,7 +154,13 @@ bool consumeLockscreenTicket(const char *nonce, size_t nonceLen, uid_t expectedO
     const char *dir = activeTicketDir();
     const uid_t dirUid = g_expectedTicketDirUid.load(std::memory_order_acquire);
     struct stat dirSt;
-    if (lstat(dir, &dirSt) != 0 || !S_ISDIR(dirSt.st_mode) || dirSt.st_uid != dirUid || (dirSt.st_mode & 077) != 0) {
+    if (lstat(dir, &dirSt) != 0) {
+        if (outErrno) {
+            *outErrno = errno;
+        }
+        return false;
+    }
+    if (!S_ISDIR(dirSt.st_mode) || dirSt.st_uid != dirUid || (dirSt.st_mode & 077) != 0) {
         return false;
     }
     char path[512];
@@ -157,6 +170,9 @@ bool consumeLockscreenTicket(const char *nonce, size_t nonceLen, uid_t expectedO
     }
     const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
+        if (outErrno) {
+            *outErrno = errno;
+        }
         return false;
     }
     struct stat st;
@@ -212,22 +228,33 @@ bool consoleOwnerUid(uid_t *outUid) {
     return true;
 }
 
+int queryIOConsoleLocked(void) {
+    io_registry_entry_t root = IORegistryEntryFromPath(kIOMainPortDefault, "IOService:/");
+    if (!root) {
+        return -1;
+    }
+    CFTypeRef value = IORegistryEntryCreateCFProperty(root, CFSTR("IOConsoleLocked"), kCFAllocatorDefault, 0);
+    IOObjectRelease(root);
+    int result = -1;
+    if (value && CFGetTypeID(value) == CFBooleanGetTypeID()) {
+        result = CFBooleanGetValue(static_cast<CFBooleanRef>(value)) ? 1 : 0;
+    }
+    if (value) {
+        CFRelease(value);
+    }
+    return result;
+}
+
 bool isConsoleLocked(void) {
     const int ov = g_lockedOverride.load(std::memory_order_acquire);
     if (ov >= 0) {
         return ov != 0;
     }
-    io_registry_entry_t root = IORegistryEntryFromPath(kIOMainPortDefault, "IOService:/");
-    if (!root) {
-        return false;
+    const int prop = queryIOConsoleLocked();
+    if (prop >= 0) {
+        return prop != 0;
     }
-    CFTypeRef value = IORegistryEntryCreateCFProperty(root, CFSTR("IOConsoleLocked"), kCFAllocatorDefault, 0);
-    IOObjectRelease(root);
-    const bool locked = (value && CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(static_cast<CFBooleanRef>(value)));
-    if (value) {
-        CFRelease(value);
-    }
-    return locked;
+    return g_activeLockUI != nil;
 }
 
 bool anyDisplayAwake(void) {
@@ -345,7 +372,97 @@ void sendCancelAsync(NSString *reqUUID) {
     });
 }
 
+bool consumeLockscreenTicketViaDaemon(const char *nonce, size_t nonceLen) {
+    if (!isTicketNonceValid(nonce, nonceLen)) {
+        return false;
+    }
+    const int fd = connectDaemon(3);
+    if (fd < 0) {
+        os_log_error(lockFpLog(), "auth-consume connect failed errno=%d", errno);
+        return false;
+    }
+    NSString *req = [[NSUUID UUID] UUIDString];
+    NSString *nonceStr = [[NSString alloc] initWithBytes:nonce length:nonceLen encoding:NSUTF8StringEncoding];
+    if (!req.length || !nonceStr.length) {
+        close(fd);
+        return false;
+    }
+    NSArray *args = @[@"auth-consume", @"--request", req, @"--ticket", nonceStr];
+    NSData *payload = [NSJSONSerialization dataWithJSONObject:args options:0 error:nil];
+    if (!payload || !writeLine(fd, payload)) {
+        os_log_error(lockFpLog(), "auth-consume write failed");
+        close(fd);
+        return false;
+    }
+    NSData *reply = readLine(fd);
+    close(fd);
+    if (!reply) {
+        os_log_error(lockFpLog(), "auth-consume empty reply");
+        return false;
+    }
+    id obj = [NSJSONSerialization JSONObjectWithData:reply options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) {
+        return false;
+    }
+    NSDictionary *dict = static_cast<NSDictionary *>(obj);
+    if ([dict[@"error"] isKindOfClass:[NSString class]]) {
+        os_log_error(lockFpLog(), "auth-consume daemon error: %{public}@", static_cast<NSString *>(dict[@"error"]));
+        return false;
+    }
+    NSString *resultStr = [dict[@"result"] isKindOfClass:[NSString class]] ? dict[@"result"] : nil;
+    if (!resultStr.length) {
+        return false;
+    }
+    NSData *innerData = [resultStr dataUsingEncoding:NSUTF8StringEncoding];
+    id inner = innerData ? [NSJSONSerialization JSONObjectWithData:innerData options:0 error:nil] : nil;
+    if (![inner isKindOfClass:[NSDictionary class]]) {
+        return false;
+    }
+    id consumed = static_cast<NSDictionary *>(inner)[@"consumed"];
+    const bool ok = ([consumed isKindOfClass:[NSNumber class]] && [consumed boolValue]);
+    os_log(lockFpLog(), "auth-consume result=%{public}s", ok ? "ok" : "rejected");
+    return ok;
+}
+
+void scheduleSessionAfterSettleLocked(void);
+
+void stopWakeWatchdogLocked(void) {
+    if (g_wakeWatchdog != nil) {
+        dispatch_source_cancel(g_wakeWatchdog);
+        g_wakeWatchdog = nil;
+    }
+}
+
+void startWakeWatchdogLocked(void) {
+    if (g_wakeWatchdog != nil || !g_activeLockUI) {
+        return;
+    }
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, monitorQueue());
+    if (!timer) {
+        return;
+    }
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+                              500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        const auto cur = static_cast<SessionState>(g_state.load(std::memory_order_acquire));
+        if (!g_activeLockUI || cur != SessionState::LockedDisplayOff) {
+            stopWakeWatchdogLocked();
+            return;
+        }
+        if (anyDisplayAwake()) {
+            os_log(lockFpLog(), "wake watchdog detected awake display; scheduling session");
+            stopWakeWatchdogLocked();
+            scheduleSessionAfterSettleLocked();
+        }
+    });
+    g_wakeWatchdog = timer;
+    dispatch_resume(timer);
+}
+
 void cancelActiveSessionLocked(SessionState nextState) {
+    if (nextState != SessionState::LockedDisplayOff) {
+        stopWakeWatchdogLocked();
+    }
     g_sessionEpoch.fetch_add(1, std::memory_order_acq_rel);
     g_state.store(static_cast<int>(nextState), std::memory_order_release);
     const int fd = g_activeFd.exchange(-1, std::memory_order_acq_rel);
@@ -362,6 +479,9 @@ void cancelActiveSessionLocked(SessionState nextState) {
     os_unfair_lock_unlock(&g_reqLock);
     if (req.length) {
         sendCancelAsync(req);
+    }
+    if (nextState == SessionState::LockedDisplayOff && g_activeLockUI != nil) {
+        startWakeWatchdogLocked();
     }
 }
 
@@ -510,8 +630,22 @@ void runIdentifyLoop(uint64_t epoch) {
 
     if (ticket.length) {
         uid_t owner = 0;
-        if (consoleOwnerUid(&owner) && consumeLockscreenTicket(ticket.UTF8String, strlen(ticket.UTF8String), owner)) {
-            os_log_info(lockFpLog(), "verified lockscreen fingerprint ticket; unlocking");
+        bool consumed = false;
+        if (consoleOwnerUid(&owner)) {
+            const char *nonce = ticket.UTF8String;
+            const size_t nonceLen = strlen(nonce);
+            if (geteuid() == g_expectedTicketDirUid.load(std::memory_order_acquire)) {
+                int localErr = 0;
+                consumed = consumeLockscreenTicket(nonce, nonceLen, owner, &localErr);
+                if (!consumed && (localErr == EACCES || localErr == EPERM)) {
+                    consumed = consumeLockscreenTicketViaDaemon(nonce, nonceLen);
+                }
+            } else {
+                consumed = consumeLockscreenTicketViaDaemon(nonce, nonceLen);
+            }
+        }
+        if (consumed) {
+            os_log(lockFpLog(), "verified lockscreen fingerprint ticket; unlocking");
             g_state.store(static_cast<int>(SessionState::IdleUnlocked), std::memory_order_release);
             triggerUnlockOnMain();
         } else {
@@ -520,6 +654,9 @@ void runIdentifyLoop(uint64_t epoch) {
         return;
     }
 
+    if (errorText.length) {
+        os_log(lockFpLog(), "auth-identify returned error: %{public}@", errorText);
+    }
     if (errorText.length && [errorText.lowercaseString containsString:@"lockout"]) {
         g_state.store(static_cast<int>(SessionState::LockedLockout), std::memory_order_release);
         return;
@@ -533,27 +670,31 @@ void runIdentifyLoop(uint64_t epoch) {
     }
 }
 
+void scheduleSessionAfterSettleLocked(void) {
+    if (!g_activeLockUI) {
+        cancelActiveSessionLocked(SessionState::IdleUnlocked);
+        return;
+    }
+    if (!anyDisplayAwake()) {
+        cancelActiveSessionLocked(SessionState::LockedDisplayOff);
+        return;
+    }
+    const auto curState = static_cast<SessionState>(g_state.load(std::memory_order_acquire));
+    if (curState == SessionState::LockedLockout) {
+        return;
+    }
+    cancelActiveSessionLocked(SessionState::LockedSettling);
+    const uint64_t epoch = g_sessionEpoch.load(std::memory_order_acquire);
+    const uint32_t settle = g_settleMs.load(std::memory_order_acquire);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(settle) * NSEC_PER_MSEC),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                       runIdentifyLoop(epoch);
+                   });
+}
+
 void scheduleSessionAfterSettle(void) {
     dispatch_async(monitorQueue(), ^{
-        if (!g_activeLockUI || !isConsoleLocked()) {
-            cancelActiveSessionLocked(SessionState::IdleUnlocked);
-            return;
-        }
-        if (!anyDisplayAwake()) {
-            cancelActiveSessionLocked(SessionState::LockedDisplayOff);
-            return;
-        }
-        const auto curState = static_cast<SessionState>(g_state.load(std::memory_order_acquire));
-        if (curState == SessionState::LockedLockout) {
-            return;
-        }
-        cancelActiveSessionLocked(SessionState::LockedSettling);
-        const uint64_t epoch = g_sessionEpoch.load(std::memory_order_acquire);
-        const uint32_t settle = g_settleMs.load(std::memory_order_acquire);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(settle) * NSEC_PER_MSEC),
-                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                           runIdentifyLoop(epoch);
-                       });
+        scheduleSessionAfterSettleLocked();
     });
 }
 
@@ -568,6 +709,19 @@ void swizzled_screenLockDidShow(id self, SEL _cmd) {
         g_origScreenLockDidShow(self, _cmd);
     }
     g_activeLockUI = self;
+    os_log(lockFpLog(), "_screenLockWindowDidShow ioConsoleLocked=%d awake=%d",
+           queryIOConsoleLocked(), anyDisplayAwake() ? 1 : 0);
+    g_state.store(static_cast<int>(SessionState::LockedDisplayOff), std::memory_order_release);
+    scheduleSessionAfterSettle();
+}
+
+void swizzled_raiseLockUI(id self, SEL _cmd) {
+    if (g_origRaiseLockUI) {
+        g_origRaiseLockUI(self, _cmd);
+    }
+    g_activeLockUI = self;
+    os_log(lockFpLog(), "_raiseLockUI ioConsoleLocked=%d awake=%d",
+           queryIOConsoleLocked(), anyDisplayAwake() ? 1 : 0);
     g_state.store(static_cast<int>(SessionState::LockedDisplayOff), std::memory_order_release);
     scheduleSessionAfterSettle();
 }
@@ -635,6 +789,21 @@ void powerCallback(void *refcon, io_service_t service, natural_t messageType, vo
     }
 }
 
+void displayWranglerCallback(void *refcon, io_service_t service, natural_t messageType, void *messageArgument) {
+    (void)refcon;
+    (void)service;
+    (void)messageArgument;
+    if (messageType == kIOMessageDeviceWillPowerOff) {
+        os_log(lockFpLog(), "IODisplayWrangler will power off");
+        cancelSession(SessionState::LockedDisplayOff);
+    } else if (messageType == kIOMessageDeviceHasPoweredOn) {
+        os_log(lockFpLog(), "IODisplayWrangler powered on activeLockUI=%d", g_activeLockUI != nil ? 1 : 0);
+        if (g_activeLockUI != nil) {
+            scheduleSessionAfterSettle();
+        }
+    }
+}
+
 void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo) {
     (void)display;
     (void)userInfo;
@@ -657,14 +826,21 @@ bool installHooksAndMonitor(bool registerSystemPower) {
     }
     bool expected = false;
     if (g_hooksInstalled.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        (void)swizzleMethod(lockCls, @selector(_screenLockWindowDidShow), swizzled_screenLockDidShow,
-                            &g_origScreenLockDidShow);
-        (void)swizzleMethod(lockCls, @selector(closeAuthAndReset:), swizzled_closeAuthAndReset,
-                            &g_origCloseAuthAndReset);
-        (void)swizzleMethod(lockCls, @selector(_lowerLockUI), swizzled_lowerLockUI, &g_origLowerLockUI);
-        (void)swizzleMethod(lockCls, @selector(authSuccess), swizzled_authSuccess, &g_origAuthSuccess);
-        (void)swizzleMethod(lockCls, @selector(defaultScreenLockHandleUnlockResult:resetAuthWindowLevel:),
-                            swizzled_handleUnlockResult, &g_origHandleUnlockResult);
+        const bool okShow = swizzleMethod(lockCls, @selector(_screenLockWindowDidShow), swizzled_screenLockDidShow,
+                                          &g_origScreenLockDidShow);
+        const bool okRaise = swizzleMethod(lockCls, @selector(_raiseLockUI), swizzled_raiseLockUI,
+                                           &g_origRaiseLockUI);
+        const bool okClose = swizzleMethod(lockCls, @selector(closeAuthAndReset:), swizzled_closeAuthAndReset,
+                                           &g_origCloseAuthAndReset);
+        const bool okLower = swizzleMethod(lockCls, @selector(_lowerLockUI), swizzled_lowerLockUI,
+                                           &g_origLowerLockUI);
+        const bool okSuccess = swizzleMethod(lockCls, @selector(authSuccess), swizzled_authSuccess,
+                                             &g_origAuthSuccess);
+        const bool okHandle = swizzleMethod(lockCls, @selector(defaultScreenLockHandleUnlockResult:resetAuthWindowLevel:),
+                                            swizzled_handleUnlockResult, &g_origHandleUnlockResult);
+        os_log(lockFpLog(), "swizzled LWDefaultScreenLockUI show=%d raise=%d close=%d lower=%d success=%d handle=%d",
+               okShow ? 1 : 0, okRaise ? 1 : 0, okClose ? 1 : 0,
+               okLower ? 1 : 0, okSuccess ? 1 : 0, okHandle ? 1 : 0);
     }
     if (registerSystemPower && !g_monitorStarted.exchange(true, std::memory_order_acq_rel)) {
         g_powerConn = IORegisterForSystemPower(nullptr, &g_powerNotifyPort, powerCallback, &g_powerNotifier);
@@ -672,8 +848,33 @@ bool installHooksAndMonitor(bool registerSystemPower) {
             CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(g_powerNotifyPort),
                                kCFRunLoopCommonModes);
         }
+        io_service_t wrangler = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IODisplayWrangler"));
+        if (wrangler != IO_OBJECT_NULL) {
+            g_wranglerNotifyPort = IONotificationPortCreate(kIOMainPortDefault);
+            if (g_wranglerNotifyPort) {
+                if (IOServiceAddInterestNotification(g_wranglerNotifyPort, wrangler, kIOGeneralInterest,
+                                                     displayWranglerCallback, nullptr, &g_wranglerNotifier) == KERN_SUCCESS) {
+                    CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(g_wranglerNotifyPort),
+                                       kCFRunLoopCommonModes);
+                }
+            }
+            IOObjectRelease(wrangler);
+        }
         CGDisplayRegisterReconfigurationCallback(displayReconfigCallback, nullptr);
-        os_log_info(lockFpLog(), "installed LWDefaultScreenLockUI fingerprint bridge");
+        NSDistributedNotificationCenter *dnc = [NSDistributedNotificationCenter defaultCenter];
+        [dnc addObserverForName:@"com.apple.screenIsLocked" object:nil queue:nil usingBlock:^(NSNotification *) {
+            os_log(lockFpLog(), "screenIsLocked activeLockUI=%d awake=%d", g_activeLockUI != nil ? 1 : 0, anyDisplayAwake() ? 1 : 0);
+            if (g_activeLockUI != nil) {
+                scheduleSessionAfterSettle();
+            }
+        }];
+        [dnc addObserverForName:@"com.apple.screenIsUnlocked" object:nil queue:nil usingBlock:^(NSNotification *) {
+            os_log(lockFpLog(), "screenIsUnlocked");
+            g_activeLockUI = nil;
+            cancelSession(SessionState::IdleUnlocked);
+        }];
+        os_log(lockFpLog(), "installed LWDefaultScreenLockUI fingerprint bridge (uid=%u wrangler=%d)",
+               geteuid(), g_wranglerNotifier != IO_OBJECT_NULL ? 1 : 0);
     }
     return true;
 }
