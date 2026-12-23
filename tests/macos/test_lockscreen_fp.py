@@ -135,7 +135,7 @@ static void *mock_server(void *) {
     const char *nonce = "0123456789abcdef0123456789abcdef";
     while (!g_stopServer.load(std::memory_order_acquire)) {
         struct pollfd pfd{srv, POLLIN, 0};
-        if (poll(&pfd, 1, 50) <= 0) continue;
+        if (poll(&pfd, 1, 10) <= 0) continue;
         int cli = accept(srv, nullptr, nullptr);
         if (cli < 0) continue;
         struct pollfd cpfd{cli, POLLIN, 0};
@@ -157,7 +157,12 @@ static void *mock_server(void *) {
                     send_line(cli, "{\"result\":\"{\\\"ticket\\\":\\\"0123456789abcdef0123456789abcdef\\\"}\"}");
                 } else {
                     for (int k = 0; k < 20 && !g_stopServer.load(std::memory_order_acquire); ++k) {
-                        usleep(10000);
+                        struct pollfd hpfd{cli, POLLIN, 0};
+                        int pr = poll(&hpfd, 1, 10);
+                        if (pr > 0) {
+                            char tmp = 0;
+                            if (read(cli, &tmp, 1) <= 0) break;
+                        }
                     }
                 }
             }
@@ -169,9 +174,10 @@ static void *mock_server(void *) {
     return nullptr;
 }
 
-static void pump_ms(uint32_t ms) {
-    const uint64_t end = mono_ms() + ms;
-    while (mono_ms() < end) {
+template <typename Pred>
+static void pump_until(Pred pred, uint32_t maxMs) {
+    const uint64_t end = mono_ms() + maxMs;
+    while (!pred() && mono_ms() < end) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
         usleep(5000);
     }
@@ -207,7 +213,7 @@ int main() {
         // 1. Direct unlock path where authSuccess does NOT call defaultScreenLockHandleUnlockResult: -> 50ms fallback fires.
         g_authSuccessCallsHandler.store(false);
         [ui _screenLockWindowDidShow];
-        pump_ms(300);
+        pump_until([] { return g_handleUnlockCalls.load() == 1; }, 2000);
         assert(g_sawLockscreenReq.load() == 1);
         assert(g_failCalls.load() == 1 && g_lastFailAttempts.load() == 1);
         assert(g_authSuccessCalls.load() == 1);
@@ -221,15 +227,16 @@ int main() {
         // 2. Display-sleep quiesce cancels listening session.
         g_serverMode.store(1);
         [ui _screenLockWindowDidShow];
-        pump_ms(120);
+        pump_until([] { return g_sawLockscreenReq.load() >= 2; }, 2000);
+        unixnu_lockscreen_fp_set_state_overrides_for_testing(1, 0, 20);
         unixnu_lockscreen_fp_notify_display_sleep_for_testing();
-        pump_ms(120);
+        pump_until([] { return unixnu_lockscreen_fp_cancel_count_for_testing() >= 1 && unixnu_lockscreen_fp_state_for_testing() == 1; }, 2000);
         assert(unixnu_lockscreen_fp_cancel_count_for_testing() >= 1);
         assert(unixnu_lockscreen_fp_state_for_testing() == 1); // LockedDisplayOff
 
         // 3. closeAuthAndReset cancels active session and clears weak UI.
         [ui closeAuthAndReset:nil];
-        pump_ms(60);
+        pump_until([] { return unixnu_lockscreen_fp_state_for_testing() == 0; }, 1000);
         assert(unixnu_lockscreen_fp_state_for_testing() == 0); // IdleUnlocked
 
         // 4. _raiseLockUI + UID-501 loginwindow ticket consumption via daemon auth-consume.
@@ -237,7 +244,7 @@ int main() {
         unixnu_lockscreen_fp_set_ipc_for_testing(g_serverSock, g_ticketDir, myUid, myUid + 1, ownerUid);
         unixnu_lockscreen_fp_set_state_overrides_for_testing(1, 1, 20);
         [ui _raiseLockUI];
-        pump_ms(300);
+        pump_until([] { return g_handleUnlockCalls.load() == 2; }, 2000);
         assert(g_sawConsumeReq.load() == 1);
         assert(g_authSuccessCalls.load() == 2);
         assert(g_handleUnlockCalls.load() == 2);
