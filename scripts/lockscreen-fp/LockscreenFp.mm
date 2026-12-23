@@ -45,7 +45,7 @@ constexpr char kExpectedMode[] = "lockscreen";
 constexpr size_t kTicketHexLen = 32u;
 constexpr uint64_t kTicketTtlMs = 8000ULL;
 constexpr size_t kTicketMaxBytes = 128u;
-constexpr uint32_t kDefaultSettleMs = 350u;
+constexpr uint32_t kDefaultSettleMs = 500u;
 constexpr int kMaxLockoutStrikes = 5;
 
 enum class SessionState : int {
@@ -91,6 +91,8 @@ io_object_t g_powerNotifier = IO_OBJECT_NULL;
 IONotificationPortRef g_powerNotifyPort = nullptr;
 io_object_t g_wranglerNotifier = IO_OBJECT_NULL;
 IONotificationPortRef g_wranglerNotifyPort = nullptr;
+io_object_t g_backlightNotifier = IO_OBJECT_NULL;
+IONotificationPortRef g_backlightNotifyPort = nullptr;
 dispatch_source_t g_wakeWatchdog = nil;
 
 os_log_t lockFpLog(void) {
@@ -257,10 +259,30 @@ bool isConsoleLocked(void) {
     return g_activeLockUI != nil;
 }
 
+int queryBacklightPanelAwake(void) {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleARMBacklight"));
+    if (svc == IO_OBJECT_NULL) {
+        return -1;
+    }
+    CFTypeRef value = IORegistryEntryCreateCFProperty(svc, CFSTR("ShengPanelAwake"), kCFAllocatorDefault, 0);
+    IOObjectRelease(svc);
+    int result = -1;
+    if (value && CFGetTypeID(value) == CFBooleanGetTypeID()) {
+        result = CFBooleanGetValue(static_cast<CFBooleanRef>(value)) ? 1 : 0;
+    }
+    if (value) {
+        CFRelease(value);
+    }
+    return result;
+}
+
 bool anyDisplayAwake(void) {
     const int ov = g_displayAwakeOverride.load(std::memory_order_acquire);
     if (ov >= 0) {
         return ov != 0;
+    }
+    if (queryBacklightPanelAwake() == 0) {
+        return false;
     }
     CGDirectDisplayID ids[16];
     uint32_t count = 0;
@@ -502,7 +524,7 @@ void reportMismatchOnMain(int strike) {
 void triggerUnlockOnMain(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         id ui = g_activeLockUI;
-        if (!ui || !isConsoleLocked()) {
+        if (!ui || !isConsoleLocked() || !anyDisplayAwake()) {
             return;
         }
         const uint64_t before = g_handleUnlockCalls.load(std::memory_order_acquire);
@@ -629,6 +651,11 @@ void runIdentifyLoop(uint64_t epoch) {
     os_unfair_lock_unlock(&g_reqLock);
 
     if (ticket.length) {
+        if (!anyDisplayAwake()) {
+            os_log(lockFpLog(), "dropping lockscreen fingerprint ticket because display is asleep");
+            g_state.store(static_cast<int>(SessionState::LockedDisplayOff), std::memory_order_release);
+            return;
+        }
         uid_t owner = 0;
         bool consumed = false;
         if (consoleOwnerUid(&owner)) {
@@ -704,13 +731,50 @@ void cancelSession(SessionState nextState) {
     });
 }
 
+void backlightInterestCallback(void *refcon, io_service_t service, natural_t messageType, void *messageArgument);
+
+void ensureBacklightInterestOnMain(void) {
+    if (g_backlightNotifier != IO_OBJECT_NULL) {
+        return;
+    }
+    io_service_t backlightSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleARMBacklight"));
+    if (backlightSvc == IO_OBJECT_NULL) {
+        return;
+    }
+    if (!g_backlightNotifyPort) {
+        g_backlightNotifyPort = IONotificationPortCreate(kIOMainPortDefault);
+    }
+    if (g_backlightNotifyPort) {
+        if (IOServiceAddInterestNotification(g_backlightNotifyPort, backlightSvc, kIOGeneralInterest,
+                                             backlightInterestCallback, nullptr, &g_backlightNotifier) == KERN_SUCCESS) {
+            CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(g_backlightNotifyPort),
+                               kCFRunLoopCommonModes);
+            os_log(lockFpLog(), "attached AppleARMBacklight interest notification");
+        }
+    }
+    IOObjectRelease(backlightSvc);
+}
+
+void ensureBacklightInterest(void) {
+    if ([NSThread isMainThread]) {
+        ensureBacklightInterestOnMain();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ensureBacklightInterestOnMain();
+        });
+    }
+}
+
 void swizzled_screenLockDidShow(id self, SEL _cmd) {
     if (g_origScreenLockDidShow) {
         g_origScreenLockDidShow(self, _cmd);
     }
+    if (g_monitorStarted.load(std::memory_order_acquire)) {
+        ensureBacklightInterest();
+    }
     g_activeLockUI = self;
-    os_log(lockFpLog(), "_screenLockWindowDidShow ioConsoleLocked=%d awake=%d",
-           queryIOConsoleLocked(), anyDisplayAwake() ? 1 : 0);
+    os_log(lockFpLog(), "_screenLockWindowDidShow ioConsoleLocked=%d awake=%d panel=%d",
+           queryIOConsoleLocked(), anyDisplayAwake() ? 1 : 0, queryBacklightPanelAwake());
     g_state.store(static_cast<int>(SessionState::LockedDisplayOff), std::memory_order_release);
     scheduleSessionAfterSettle();
 }
@@ -719,9 +783,12 @@ void swizzled_raiseLockUI(id self, SEL _cmd) {
     if (g_origRaiseLockUI) {
         g_origRaiseLockUI(self, _cmd);
     }
+    if (g_monitorStarted.load(std::memory_order_acquire)) {
+        ensureBacklightInterest();
+    }
     g_activeLockUI = self;
-    os_log(lockFpLog(), "_raiseLockUI ioConsoleLocked=%d awake=%d",
-           queryIOConsoleLocked(), anyDisplayAwake() ? 1 : 0);
+    os_log(lockFpLog(), "_raiseLockUI ioConsoleLocked=%d awake=%d panel=%d",
+           queryIOConsoleLocked(), anyDisplayAwake() ? 1 : 0, queryBacklightPanelAwake());
     g_state.store(static_cast<int>(SessionState::LockedDisplayOff), std::memory_order_release);
     scheduleSessionAfterSettle();
 }
@@ -804,6 +871,28 @@ void displayWranglerCallback(void *refcon, io_service_t service, natural_t messa
     }
 }
 
+void backlightInterestCallback(void *refcon, io_service_t service, natural_t messageType, void *messageArgument) {
+    (void)refcon;
+    (void)service;
+    (void)messageArgument;
+    if (messageType != kIOMessageServicePropertyChange &&
+        messageType != kIOMessageDeviceWillPowerOff &&
+        messageType != kIOMessageDeviceHasPoweredOn) {
+        return;
+    }
+    const int panelAwake = queryBacklightPanelAwake();
+    os_log(lockFpLog(), "AppleARMBacklight interest msg=0x%x panelAwake=%d activeLockUI=%d",
+           messageType, panelAwake, g_activeLockUI != nil ? 1 : 0);
+    if (panelAwake == 0) {
+        cancelSession(SessionState::LockedDisplayOff);
+    } else if (panelAwake == 1 && g_activeLockUI != nil) {
+        const auto cur = static_cast<SessionState>(g_state.load(std::memory_order_acquire));
+        if (cur == SessionState::LockedDisplayOff) {
+            scheduleSessionAfterSettle();
+        }
+    }
+}
+
 void displayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo) {
     (void)display;
     (void)userInfo;
@@ -860,6 +949,7 @@ bool installHooksAndMonitor(bool registerSystemPower) {
             }
             IOObjectRelease(wrangler);
         }
+        ensureBacklightInterest();
         CGDisplayRegisterReconfigurationCallback(displayReconfigCallback, nullptr);
         NSDistributedNotificationCenter *dnc = [NSDistributedNotificationCenter defaultCenter];
         [dnc addObserverForName:@"com.apple.screenIsLocked" object:nil queue:nil usingBlock:^(NSNotification *) {
@@ -873,8 +963,9 @@ bool installHooksAndMonitor(bool registerSystemPower) {
             g_activeLockUI = nil;
             cancelSession(SessionState::IdleUnlocked);
         }];
-        os_log(lockFpLog(), "installed LWDefaultScreenLockUI fingerprint bridge (uid=%u wrangler=%d)",
-               geteuid(), g_wranglerNotifier != IO_OBJECT_NULL ? 1 : 0);
+        os_log(lockFpLog(), "installed LWDefaultScreenLockUI fingerprint bridge (uid=%u wrangler=%d backlight=%d)",
+               geteuid(), g_wranglerNotifier != IO_OBJECT_NULL ? 1 : 0,
+               g_backlightNotifier != IO_OBJECT_NULL ? 1 : 0);
     }
     return true;
 }
