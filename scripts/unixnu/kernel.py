@@ -192,12 +192,22 @@ def build_archives(ctx, env):
         else:
             parts = shlex.split(entry)
             label = f'archive-{index:02d}-{Path(parts[0]).stem}'
-        executable = Path(parts[0])
-        if executable.suffix in ('.py', '.sh'):
-            script = executable if executable.is_absolute() else ctx.tree / 'scripts' / executable
+        raw = parts[0]
+        if raw.startswith('device:'):
+            script = ctx.device / raw[len('device:'):]
             if not script.is_file():
                 raise Error(f'{label}: build script missing: {script}')
-            parts = ['python3' if executable.suffix == '.py' else 'bash', str(script), *parts[1:]]
+            if script.suffix in ('.py', '.sh'):
+                parts = ['python3' if script.suffix == '.py' else 'bash', str(script), *parts[1:]]
+            else:
+                parts = [str(script), *parts[1:]]
+        else:
+            executable = Path(raw)
+            if executable.suffix in ('.py', '.sh'):
+                script = executable if executable.is_absolute() else ctx.tree / 'scripts' / executable
+                if not script.is_file():
+                    raise Error(f'{label}: build script missing: {script}')
+                parts = ['python3' if executable.suffix == '.py' else 'bash', str(script), *parts[1:]]
         log(f'kernel: {label}')
         run(parts, cwd=ctx.tree, env=env, log_file=ctx.logs / f'{label}.log')
         components.sync_outputs(ctx, ctx.modules)
@@ -218,7 +228,13 @@ def preflight(ctx):
                  ('tool', 'data_seed_tool', 'audio_tool', 'wifi_tool', 'bluetooth_tool') if runtime.get(name)]
     commands += [shlex.split(command) for command in runtime.get('firmware_tools', [])]
     for parts in commands:
-        command = Path(parts[0])
+        raw = parts[0]
+        if raw.startswith('device:'):
+            source = ctx.device / raw[len('device:'):]
+            if not source.is_file():
+                missing.append(str(source))
+            continue
+        command = Path(raw)
         if command.suffix in ('.py', '.sh'):
             source = command if command.is_absolute() else ctx.tree / (command if command.parts[0] == 'scripts' else Path('scripts') / command)
             if not source.is_file():
@@ -413,7 +429,14 @@ def prelink(ctx, adreno_abi=None):
             if not candidate.is_file():
                 raise Error('prelink completed without writing a kernel candidate')
             if spec.get('regression_policy'):
-                policy = json.loads((ctx.tree / spec['regression_policy']).read_text())
+                policy_raw = spec['regression_policy']
+                if policy_raw.startswith('device:'):
+                    policy_path = ctx.device / policy_raw[len('device:'):]
+                else:
+                    policy_path = ctx.tree / policy_raw
+                    if not policy_path.is_file() and (ctx.device / policy_raw).is_file():
+                        policy_path = ctx.device / policy_raw
+                policy = json.loads(policy_path.read_text())
                 if policy['kernelcache_sha256'] != sha256_file(cache):
                     raise Error('prelink regression policy names another kernelcache')
                 check_prelink_regressions(json.loads(candidate.with_suffix('.json').read_text()), policy)

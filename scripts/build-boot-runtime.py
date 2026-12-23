@@ -334,6 +334,24 @@ def icon_cache_job():
     return dict(Label='org.unixnu.icon-cache.generation', RunAtLoad=True, ProgramArguments=['/bin/sh', '-c', command])
 
 
+def spotlight_off_job():
+    """Disable Spotlight indexing by default on macOS boots unless explicitly opted in.
+
+    Opt back in on a device by creating /private/var/db/.unixnu-spotlight-enable
+    and running `sudo mdutil -a -i on`. Boards can omit the job at build time
+    by setting runtime.spotlight_off = false.
+    """
+    command = (
+        '[ -f /private/var/db/.unixnu-spotlight-enable ] && exit 0\n'
+        'for attempt in 1 2 3 4 5; do\n'
+        '    /usr/bin/mdutil -a -i off >/dev/null 2>&1 && exit 0\n'
+        '    /bin/sleep 2\n'
+        'done\n'
+        'exit 0'
+    )
+    return dict(Label='org.unixnu.spotlight-off', RunAtLoad=True, ProgramArguments=['/bin/sh', '-c', command])
+
+
 def airplay_sw_encoder_prefs():
     """System preferences for AirPlay mirroring sender & receiver on macOS boards without Apple AVE / 4:4:4 HEVC HW decode.
 
@@ -411,23 +429,6 @@ def build_power_bridge_runtime(addon, work, out, target='macos27', pagesize=None
     staged = out / 'power-bridge-addon.bin'
     candidate.replace(staged)
     (out / 'power-bridge.json').write_bytes((power_bridge / 'report.json').read_bytes())
-    return staged, report
-
-
-def build_session_restorer_runtime(addon, work, out, target='macos27', pagesize=None):
-    """Build and stage the wallpaper-first ordered unixnu-session-restorer LaunchAgent into the macOS runtime addon."""
-    if target != 'macos27' or addon is None:
-        raise ValueError('session-restorer service requires a macOS runtime addon')
-    pagesize = resolve_pagesize({'page_size': pagesize} if pagesize is not None else None)
-    session_restorer = work / 'session-restorer'
-    script('session-restorer/build.py', session_restorer, target, '--pagesize', str(pagesize))
-    report = json.loads((session_restorer / 'report.json').read_text())
-    candidate = work / 'session-restorer-addon.bin'
-    script('addon-add-dir.py', addon, candidate, 'bin', session_restorer / 'bin',
-           'Library/LaunchAgents', session_restorer / 'agents')
-    staged = out / 'session-restorer-addon.bin'
-    candidate.replace(staged)
-    (out / 'session-restorer.json').write_bytes((session_restorer / 'report.json').read_bytes())
     return staged, report
 
 
@@ -633,7 +634,6 @@ def main():
         lockscreen_fp_report = None
         corefp_report = None
         power_bridge_report = None
-        session_restorer_report = None
         if request.get('target') == 'macos27' and addon is not None:
             # macOS: the stand-in the kernel runs in place of a daemon on its deny-exec list (scripts/absent-service), at
             # /private/var/ngpu/bin/unixnu-absentd; its hash joins the owner trust with the addon's other executables.
@@ -702,10 +702,6 @@ def main():
             # macOS: event-driven Low/High Power Mode bridge daemon (/private/var/ngpu/bin/unixnu-power-bridge) + LaunchDaemon.
             if request.get('power_bridge', True):
                 addon, power_bridge_report = build_power_bridge_runtime(addon, work, out, request['target'], pagesize=pagesize)
-            # macOS: wallpaper-first, lightweight-first serial session restorer (/private/var/ngpu/bin/unixnu-session-restorer)
-            # + Aqua LaunchAgent (/Library/LaunchAgents/org.unixnu.session-restorer.plist). Opt out with session_restorer=false.
-            if request.get('session_restorer', True):
-                addon, session_restorer_report = build_session_restorer_runtime(addon, work, out, request['target'], pagesize=pagesize)
             # macOS: .skipbuddy in the Data volume's user template (/Library/User Template/Non_localized, which createhomedir copies
             # into every new home). A new account's first login otherwise runs Setup Assistant's MiniBuddy (MiniLauncherPlugin sets
             # MiniBuddyLaunch unless the home holds .skipbuddy), which keeps loginwindow from starting the Dock and Finder; this
@@ -747,6 +743,9 @@ def main():
             if not test_scripts:
                 (jobs / 'org.unixnu.icon-cache.generation.plist').write_bytes(
                     plistlib.dumps(icon_cache_job(), fmt=plistlib.FMT_XML))
+            if request.get('spotlight_off', True):
+                (jobs / 'org.unixnu.spotlight-off.plist').write_bytes(
+                    plistlib.dumps(spotlight_off_job(), fmt=plistlib.FMT_XML))
             directories = ['Library/LaunchDaemons', jobs]
             manual = work / 'desktop-share'
             manual.mkdir()
@@ -799,7 +798,6 @@ def main():
                                   or airdrop_report is not None or lockscreen_fp_report is not None
                                   or corefp_report is not None
                                   or power_bridge_report is not None
-                                  or session_restorer_report is not None
                                   or request.get('fingerprint') or request.get('focus_pen')):
             # Keep every original module intact. Append only absent hashes;
             # rebuilding from a previously integrated addon stays idempotent.
