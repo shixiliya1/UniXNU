@@ -60,7 +60,7 @@
 	url = https://github.com/UniXNU/QcomBaseband.git
 [submodule "drivers/NativeMetal"]
 	path = drivers/NativeMetal
-	url = https://github.com/UniXNU/NativeMetal.git
+	url = https://github.com/shixiliya1/NativeMetal.git
 [submodule "drivers/NativeIOA2Audio"]
 	path = drivers/NativeIOA2Audio
 	url = https://github.com/UniXNU/NativeIOA2Audio.git
