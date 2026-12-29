@@ -13,6 +13,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import tempfile
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
+MACH_O_MAGICS = (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe')
 sys.path.insert(0, str(ROOT / 'scripts'))
 from mesa_patch_identity import validate_recorded_patches
 
@@ -205,7 +207,7 @@ def addon_hashes(path, work, system_bundles=(), system_executables=None):
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(body)
         output.chmod(mode & 0o777)
-        if body[:4] in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe'):
+        if body[:4] in MACH_O_MAGICS:
             unchanged = (system_executables or {}).get(name)
             if unchanged and hashlib.sha256(body).hexdigest() != unchanged:
                 raise ValueError('original system executable changed in addon: ' + name)
@@ -435,12 +437,13 @@ def build_fingerprint_runtime(request, addon, work, out):
     """Build the selected device fingerprint service into the owner addon; no target installer."""
     if request.get('target') != 'macos27' or addon is None:
         raise ValueError('fingerprint service requires a macOS runtime addon')
+    device_scripts = Path(request['device']) / 'scripts'
     fingerprint = work / 'fingerprint'
-    builder = Path(request['device']) / 'scripts/build-fingerprint-app.py'
+    builder = device_scripts / 'build-fingerprint-app.py'
     if not builder.is_file():
         raise ValueError('selected device has no fingerprint runtime builder')
     firmware = work / 'fingerprint-firmware'
-    run(sys.executable, Path(request['device']) / 'scripts/stage-fingerprint-firmware.py', firmware)
+    run(sys.executable, device_scripts / 'stage-fingerprint-firmware.py', firmware)
     run(sys.executable, builder, fingerprint)
     # sheng Touch ID only: keep the BiometricKit daemon and its /usr/libexec
     # union-mount copy plus the FPC TA firmware. The legacy Finger ID/Xiaomi
@@ -452,9 +455,24 @@ def build_fingerprint_runtime(request, addon, work, out):
     libexec = work / 'fingerprint-libexec'
     libexec.mkdir()
     shutil.copy2(fingerprint / 'sheng-biometricd', libexec / 'biometrickitd')
+    directories = ['fingerprint', touchid, 'libexec', libexec, 'firmware', firmware / 'firmware']
+    associate_builder = device_scripts / 'build-aks-associate.py'
+    if associate_builder.is_file():
+        associate_bin = work / 'aks-associate'
+        associate_bin.mkdir()
+        run(sys.executable, associate_builder, associate_bin)
+        associate = associate_bin / 'unixnu-aks-associate'
+        if associate_bin.is_symlink() or list(associate_bin.iterdir()) != [associate]:
+            raise ValueError('AKS association builder must produce only unixnu-aks-associate')
+        if not stat.S_ISREG(associate.lstat().st_mode) or not os.access(associate, os.X_OK):
+            raise ValueError('unixnu-aks-associate must be a regular executable file')
+        with associate.open('rb') as executable:
+            if executable.read(4) not in MACH_O_MAGICS:
+                raise ValueError('unixnu-aks-associate must be a Mach-O executable')
+        verified_cdhash(associate)
+        directories.extend(('bin', associate_bin))
     candidate = work / 'fingerprint-addon.bin'
-    script('addon-add-dir.py', addon, candidate, 'fingerprint', touchid,
-           'libexec', libexec, 'firmware', firmware / 'firmware')
+    script('addon-add-dir.py', addon, candidate, *directories)
     addon = out / 'fingerprint-addon.bin'
     candidate.replace(addon)
     return addon
