@@ -45,6 +45,7 @@ import stat
 import struct
 import subprocess
 import sys
+sys.dont_write_bytecode = True
 import tempfile
 import uuid
 
@@ -114,11 +115,23 @@ def os_mount(image):
         point = Path(td) / 'os'
         point.mkdir()
         attached = plistlib.loads(subprocess.check_output(['hdiutil', 'attach', '-readonly', '-nobrowse', '-noverify',
-                                                           '-mountpoint', point, '-plist', image]))
+                                                           '-nomount', '-plist', image]))
+        volume = next((item.get('dev-entry') for item in attached.get('system-entities', [])
+                       if item.get('potentially-mountable') and item.get('dev-entry')), None)
+        device = attached['system-entities'][0]['dev-entry']
+        if not volume:
+            subprocess.run(['hdiutil', 'detach', device, '-force'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            raise SystemExit(f'{image}: no mountable APFS volume in OS image')
         try:
+            subprocess.run(['diskutil', 'mount', 'readOnly', '-mountPoint', point, volume],
+                           check=True, stdout=subprocess.DEVNULL)
             yield point
         finally:
-            subprocess.run(['hdiutil', 'detach', attached['system-entities'][0]['dev-entry']], check=True)
+            subprocess.run(['diskutil', 'unmount', point, 'force'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['hdiutil', 'detach', device, '-force'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 SF_RESTRICTED = 0x00080000
@@ -196,7 +209,8 @@ def add_user(dslocal, name, password, uid=501, real_name=None):
     guid = str(uuid.uuid4()).upper()
     write_root(dslocal / 'users' / (name + '.plist'), plistlib.dumps({
         'name': [name], 'realname': [real_name or name], 'uid': [str(uid)], 'gid': ['20'], 'home': ['/Users/' + name], 'shell': ['/bin/zsh'],
-        'generateduid': [guid], 'passwd': ['********'], 'authentication_authority': [';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>'],
+        'generateduid': [guid], 'passwd': ['********'],
+        'authentication_authority': [';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>'],
         'ShadowHashData': [shadow], '_writers_passwd': [name], '_writers_realname': [name], '_writers_hint': [name]},
         fmt=plistlib.FMT_BINARY), 0o600)
     for group in ('admin', 'staff'):

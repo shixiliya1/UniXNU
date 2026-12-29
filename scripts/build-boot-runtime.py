@@ -50,12 +50,23 @@ def os_mount(image, work):
     mount = work / 'os-mount'
     mount.mkdir()
     attached = plistlib.loads(subprocess.check_output(['hdiutil', 'attach', '-readonly', '-nobrowse',
-                                                       '-mountpoint', str(mount), '-plist', str(image)]))
+                                                       '-noverify', '-nomount', '-plist', str(image)]))
+    volume = next((item.get('dev-entry') for item in attached.get('system-entities', [])
+                   if item.get('potentially-mountable') and item.get('dev-entry')), None)
     device = attached['system-entities'][0]['dev-entry']
+    if not volume:
+        subprocess.run(['hdiutil', 'detach', device, '-force'],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        raise SystemExit(f'{image}: no mountable APFS volume in OS image')
     try:
+        subprocess.run(['diskutil', 'mount', 'readOnly', '-mountPoint', str(mount), str(volume)],
+                       check=True, stdout=subprocess.DEVNULL)
         yield mount
     finally:
-        run('hdiutil', 'detach', device)
+        subprocess.run(['diskutil', 'unmount', str(mount), 'force'],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(['hdiutil', 'detach', device, '-force'],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def checkout(path, pin):
@@ -352,6 +363,36 @@ def spotlight_off_job():
     return dict(Label='org.unixnu.spotlight-off', RunAtLoad=True, ProgramArguments=['/bin/sh', '-c', command])
 
 
+def powerlog_after_unlock_job():
+    """Restart PerfPowerServices once the console login has unlocked the keybag.
+
+    On automatic login PerfPowerServices starts before loginwindow unlocks the
+    keybag, sees KEYBAG: Locked and stays in lite mode without opening the
+    PowerLog database.  Wait for the console session, then restart it if it
+    does not hold the database open so PowerLogCore records battery and
+    screen-on history again.
+    """
+    command = (
+        'while :; do\n'
+        '    /usr/bin/who 2>/dev/null | /usr/bin/grep -q " console" && break\n'
+        '    /bin/sleep 2\n'
+        'done\n'
+        'for attempt in 1 2 3; do\n'
+        '    /bin/sleep 3\n'
+        '    pid=$(/usr/bin/pgrep -x PerfPowerServices)\n'
+        '    if [ -n "$pid" ] && /usr/sbin/lsof -p "$pid" 2>/dev/null | '
+        '/usr/bin/grep -q "CurrentPowerlog.PLSQL"; then\n'
+        '        exit 0\n'
+        '    fi\n'
+        '    [ -n "$pid" ] && /bin/kill "$pid"\n'
+        '    /bin/sleep 5\n'
+        'done\n'
+        'exit 0'
+    )
+    return dict(Label='org.unixnu.powerlog-after-unlock', RunAtLoad=True,
+                ProgramArguments=['/bin/sh', '-c', command])
+
+
 def airplay_sw_encoder_prefs():
     """System preferences for AirPlay mirroring sender & receiver on macOS boards without Apple AVE / 4:4:4 HEVC HW decode.
 
@@ -401,15 +442,19 @@ def build_fingerprint_runtime(request, addon, work, out):
     firmware = work / 'fingerprint-firmware'
     run(sys.executable, Path(request['device']) / 'scripts/stage-fingerprint-firmware.py', firmware)
     run(sys.executable, builder, fingerprint)
-    jobs = work / 'fingerprint-jobs'
-    jobs.mkdir()
-    plist_candidates = sorted(fingerprint.glob('org.unixnu.*fingerprint*.plist'))
-    if not plist_candidates:
-        raise ValueError('fingerprint runtime builder produced no LaunchDaemon plist')
-    shutil.copy2(plist_candidates[0], jobs)
+    # sheng Touch ID only: keep the BiometricKit daemon and its /usr/libexec
+    # union-mount copy plus the FPC TA firmware. The legacy Finger ID/Xiaomi
+    # Fingerprint app, helper, PAM/SecurityAgent plugins and the
+    # org.unixnu.sheng-fingerprint LaunchDaemon bootstrap stay out of boot.
+    touchid = work / 'fingerprint-touchid'
+    touchid.mkdir()
+    shutil.copy2(fingerprint / 'sheng-biometricd', touchid / 'sheng-biometricd')
+    libexec = work / 'fingerprint-libexec'
+    libexec.mkdir()
+    shutil.copy2(fingerprint / 'sheng-biometricd', libexec / 'biometrickitd')
     candidate = work / 'fingerprint-addon.bin'
-    script('addon-add-dir.py', addon, candidate, 'fingerprint', fingerprint,
-           'Library/LaunchDaemons', jobs, 'firmware', firmware / 'firmware')
+    script('addon-add-dir.py', addon, candidate, 'fingerprint', touchid,
+           'libexec', libexec, 'firmware', firmware / 'firmware')
     addon = out / 'fingerprint-addon.bin'
     candidate.replace(addon)
     return addon
@@ -631,7 +676,6 @@ def main():
         music_report = None
         ids_report = None
         airdrop_report = None
-        lockscreen_fp_report = None
         corefp_report = None
         power_bridge_report = None
         if request.get('target') == 'macos27' and addon is not None:
@@ -674,16 +718,6 @@ def main():
             addon = out / 'airdrop-compat-addon.bin'
             candidate.replace(addon)
             (out / 'airdrop-compat.json').write_bytes((airdrop / 'report.json').read_bytes())
-            # macOS: owner loginwindow side-fingerprint lockscreen bridge (/usr/lib/libunixnu_lockscreen_fp.dylib).
-            # Staged here (outside build_fingerprint_runtime) so check-fingerprint-runtime-host.py stays at 6 hashes.
-            lockscreen_fp = work / 'lockscreen-fp'
-            script('lockscreen-fp/build.py', lockscreen_fp, 'macos27', '--pagesize', str(pagesize))
-            lockscreen_fp_report = json.loads((lockscreen_fp / 'report.json').read_text())
-            candidate = work / 'lockscreen-fp-addon.bin'
-            script('addon-add-dir.py', addon, candidate, 'lib', lockscreen_fp / 'lib')
-            addon = out / 'lockscreen-fp-addon.bin'
-            candidate.replace(addon)
-            (out / 'lockscreen-fp.json').write_bytes((lockscreen_fp / 'report.json').read_bytes())
             # macOS: pure-arm64 (non-arm64e) software FairPlay helper daemon (/private/var/ngpu/bin/unixnu-corefp-helper)
             # + LaunchDaemon. Proprietary libCoreFP.so is never bundled by default; helper runs in not_configured state
             # until the user stages local blobs to /private/var/db/unixnu-corefp/lib/ (or sets UNIXNU_COREFP_LOCAL_DIR).
@@ -746,6 +780,8 @@ def main():
             if request.get('spotlight_off', True):
                 (jobs / 'org.unixnu.spotlight-off.plist').write_bytes(
                     plistlib.dumps(spotlight_off_job(), fmt=plistlib.FMT_XML))
+            (jobs / 'org.unixnu.powerlog-after-unlock.plist').write_bytes(
+                plistlib.dumps(powerlog_after_unlock_job(), fmt=plistlib.FMT_XML))
             directories = ['Library/LaunchDaemons', jobs]
             manual = work / 'desktop-share'
             manual.mkdir()
@@ -795,7 +831,7 @@ def main():
         if trust is not None and (request.get('wifi_tool') or bluetooth_report is not None or appsync_report is not None
                                   or apple_auth_report is not None
                                   or absent_report is not None or music_report is not None or ids_report is not None
-                                  or airdrop_report is not None or lockscreen_fp_report is not None
+                                  or airdrop_report is not None
                                   or corefp_report is not None
                                   or power_bridge_report is not None
                                   or request.get('fingerprint') or request.get('focus_pen')):
