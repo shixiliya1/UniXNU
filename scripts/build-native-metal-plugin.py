@@ -54,7 +54,20 @@ DEFAULT_MESA_SRC = ROOT / '.cache/mesa-work'
 DEFAULT_WORK = ROOT / 'build/native-metal-v2-work'
 DEFAULT_SEED_CACHE_DIR = ROOT / 'build/native-metal-air-seed-macos27'
 DEFAULT_IOS_SEED_CACHE_DIR = ROOT / 'build/native-metal-air-seed-ios27'
-MACOS27_PROFILE = ROOT / 'profiles/os/macos-27.3-26C5035r/profile.toml'
+def _default_macos27_profile() -> Path:
+    env_profile = os.environ.get('UNIXNU_OS_PROFILE', '').strip()
+    if env_profile:
+        candidate = Path(env_profile)
+        if candidate.is_dir() or candidate.name.startswith('macos-'):
+            candidate = candidate / 'profile.toml'
+        if candidate.parent.name.startswith('macos-'):
+            if not candidate.is_file():
+                raise SystemExit(f'UNIXNU_OS_PROFILE points to missing macOS profile: {candidate}')
+            return candidate
+    return ROOT / 'profiles/os/macos-27.3-26C5035r/profile.toml'
+
+
+MACOS27_PROFILE = _default_macos27_profile()
 EXPECTED_MESA_COMMIT = '85fda3b36405bcaea8bffc64aa4f2651dc90770d'
 TRIPLE = 'arm64e-apple-macos27.0'
 RUST_TRIPLE = 'arm64e-apple-darwin'

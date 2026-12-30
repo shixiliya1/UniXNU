@@ -167,7 +167,7 @@ def prepare(ctx, kernel_build=False):
         raw_tool = spec['tool']
         tool_path = ctx.device / raw_tool[len('device:'):] if raw_tool.startswith('device:') else ctx.tree / raw_tool
         run([sys.executable, tool_path, '--request', request_path], cwd=ctx.tree,
-            env=dict(os.environ, UNIXNU_DEVICE=str(ctx.device), UNIXNU_PAGE_SIZE=str(page_size)),
+            env=dict(os.environ, UNIXNU_DEVICE=str(ctx.device), UNIXNU_PAGE_SIZE=str(page_size), UNIXNU_OS_PROFILE=str(ctx.profile_roots['os'] / 'profile.toml'), UNIXNU_IPSW_BUILD=ctx.board.get('ipsw', {}).get('build', '')),
             log_file=ctx.logs / 'runtime.log')
         if not report.is_file():
             raise Error('runtime builder did not produce generated.json')

@@ -27,16 +27,24 @@ def resolve_os(ctx, wanted):
     device_names = sorted(path.name for path in device_os_dir.iterdir() if path.is_dir()) if device_os_dir.is_dir() else []
     if wanted in device_names:
         return wanted
+    if wanted == 'macos-27' and 'macos-27.3-26C5035r' in names:
+        return 'macos-27.3-26C5035r'
     family, version = 'ipados-', wanted
     for prefix in ('ipados-', 'macos-', 'ios-'):
         if wanted.startswith(prefix):
             family, version = prefix, wanted[len(prefix):]
             break
-    matches = [name for name in names
-               if name.startswith(f'{family}{version}.') or name.startswith(f'{family}{version}-')]
+    exact = [name for name in names if name.startswith(f'{family}{version}-')]
+    matches = exact if exact else [
+        name for name in names
+        if name.startswith(f'{family}{version}.') or name.startswith(f'{family}{version}-')
+    ]
     if not matches and device_names:
-        matches = [name for name in device_names
-                   if name.startswith(f'{family}{version}.') or name.startswith(f'{family}{version}-')]
+        dev_exact = [name for name in device_names if name.startswith(f'{family}{version}-')]
+        matches = dev_exact if dev_exact else [
+            name for name in device_names
+            if name.startswith(f'{family}{version}.') or name.startswith(f'{family}{version}-')
+        ]
     if len(matches) != 1:
         all_names = sorted(set(names) | set(device_names))
         raise Error(f'--os {wanted}: expected one of {", ".join(all_names)} or 17, 26, 27, macos-27')
