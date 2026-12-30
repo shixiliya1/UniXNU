@@ -13,6 +13,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from unixnu.profiles import resolve_os
+from unixnu import patches
 from unixnu.util import Error
 
 
@@ -84,16 +85,22 @@ class Macos2731ProfileTests(unittest.TestCase):
         self.assertEqual(abi['virtual_entries'], 272)
         self.assertEqual(abi['instance_bytes'], 136)
         self.assertEqual(p26['kernel']['prelink']['roots'], p26_old['kernel']['prelink']['roots'])
-        s_new = [l for l in (ROOT / 'profiles/os/macos-27.3.1-26C91/patches/xnu/series').read_text().splitlines() if l.strip() and not l.startswith('#')]
-        s_old = [l for l in (ROOT / 'profiles/os/macos-27.3-26C5035r/patches/xnu/series').read_text().splitlines() if l.strip() and not l.startswith('#')]
-        self.assertEqual(len(s_new), len(s_old))
-        series_dir = ROOT / 'profiles/os/macos-27.3.1-26C91/patches/xnu'
-        for entry in s_new:
-            if entry.startswith('arch:'):
-                p = (ROOT / 'profiles/arch/arm64e' / entry[len('arch:'):]).resolve()
-            else:
-                p = (series_dir / entry).resolve()
-            self.assertTrue(p.is_file(), f'missing series patch {entry} -> {p}')
+        self.assertEqual(p26['os']['xnu_revision'], p26_old['os']['xnu_revision'])
+        self.assertEqual(p26['userdata']['windows'], p26_old['userdata']['windows'])
+        for window in p26['userdata']['windows']:
+            prefix = window['name'].lower()
+            for suffix in ('_image_sha256', '_volume_uuid'):
+                self.assertNotEqual(p26['root'][prefix + suffix], p26_old['root'][prefix + suffix])
+        self.assertEqual(p26['payload']['adt']['root_match_volume_uuid'], p26['root']['os_volume_uuid'])
+
+        def series(profile):
+            ctx = self._ctx()
+            ctx.profile_roots = {'os': ROOT / 'profiles/os' / profile['os']['name'],
+                                 'arch': ROOT / 'profiles/arch' / profile['os']['arch']}
+            ctx.board = {'kernel': {'patch_series': ['os:patches/xnu/series']}}
+            return patches.plan(ctx, {})
+
+        self.assertEqual(series(p26), series(p26_old))
         # Directory path form of UNIXNU_OS_PROFILE also resolves cleanly
         mod_dir = _load_native_metal_module({'UNIXNU_OS_PROFILE': str(ROOT / 'profiles/os/macos-27.3.1-26C91')})
         self.assertEqual(mod_dir.MACOS27_PROFILE, ROOT / 'profiles/os/macos-27.3.1-26C91/profile.toml')

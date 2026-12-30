@@ -73,7 +73,7 @@ class GpuBackendSelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(Error, 'requires target macos27 or ios27'):
             runtime.resolve_gpu_backend(argparse.Namespace(gpu_backend='native'), ios17_spec, {})
 
-    def _run_prepare_for_backend(self, gpu_backend=None, env_override=None, board_backend=None):
+    def _run_prepare_for_backend(self, gpu_backend=None, env_override=None, board_backend=None, profile=None):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td)
             (out / 'runtime').mkdir()
@@ -117,6 +117,10 @@ class GpuBackendSelectionTests(unittest.TestCase):
                     init_data=False,
                 ),
             )
+            if profile:
+                ctx.profile_roots = {'os': ROOT / 'profiles/os' / profile}
+                ctx.board['ipsw'] = {'build': profile.rsplit('-', 1)[-1]}
+                spec['build'] = ctx.board['ipsw']['build']
             captured = {}
             disk_calls = []
 
@@ -128,6 +132,9 @@ class GpuBackendSelectionTests(unittest.TestCase):
                 req_file = Path(command[-1])
                 req = json.loads(req_file.read_text())
                 captured.update(req)
+                if profile:
+                    self.assertEqual(kwargs['env']['UNIXNU_OS_PROFILE'], str(ctx.profile_roots['os'] / 'profile.toml'))
+                    self.assertEqual(kwargs['env']['UNIXNU_IPSW_BUILD'], req['build'])
                 addon_out = Path(req['output']) / 'gpuaddon.bin'
                 trust_out = Path(req['output']) / 'owner-trust.bundle'
                 addon_out.write_bytes(b'NGPUADD2')
@@ -140,6 +147,8 @@ class GpuBackendSelectionTests(unittest.TestCase):
 
             env = dict(os.environ)
             env.pop('UNIXNU_GPU_BACKEND', None)
+            if profile:
+                env.update(UNIXNU_OS_PROFILE='stale/profile.toml', UNIXNU_IPSW_BUILD='stale')
             if env_override is not None:
                 env['UNIXNU_GPU_BACKEND'] = env_override
             with patch.dict(os.environ, env, clear=True), \
@@ -155,6 +164,12 @@ class GpuBackendSelectionTests(unittest.TestCase):
         self.assertEqual(captured['gpu_backend'], 'native')
         self.assertNotIn('prime_images', captured)
         self.assertEqual(disk_calls, ['OS'])
+
+    def test_runtime_passes_selected_profile_and_build_to_addon_tools(self):
+        for profile in ('macos-27.3-26C5035r', 'macos-27.3.1-26C91'):
+            with self.subTest(profile=profile):
+                captured, _ = self._run_prepare_for_backend(profile=profile)
+                self.assertEqual(captured['build'], profile.rsplit('-', 1)[-1])
 
     def test_macos27_m2v_fallback_populates_prime_images(self):
         captured, disk_calls = self._run_prepare_for_backend(env_override='m2v', board_backend='native')

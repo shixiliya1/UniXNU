@@ -115,9 +115,15 @@ Kernel arguments that the macOS patch series adds:
 ## 3. Select the profile {#select}
 
 `--os` applies to one command. Pass it to every command of a macOS build, or
-set `board.os_profile` on a board that builds macOS only. `macos-27` resolves to
-`macos-27.3-26C5035r`, and the output directory is
-`out/<device>/macos-27.3-26C5035r/<config>/`.
+set `board.os_profile` on a board that builds macOS only. `macos-27` and
+`macos-27.3` select `macos-27.3-26C5035r`. On boards with matching overrides
+and ABI data, `--os macos-27.3.1-26C91` (alias `macos-27.3.1`) selects 27.3.1.
+Each profile has its own `out/<device>/<profile>/<config>/` directory.
+
+For sheng, pass the same `--os` to `scripts/prepare-macos-install.py`.
+The first 26C91 build needs policies generated from its OS, SystemOS and App
+images. Use `--reuse-policies` only for a matching, previously verified set.
+Preserve the installation's Data seed separately when updating an existing device.
 
 ```sh
 ./unixnu defconfig <device>_macos_defconfig -D ../UniXNU-<device> --os macos-27

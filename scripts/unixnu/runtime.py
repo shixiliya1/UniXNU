@@ -166,9 +166,14 @@ def prepare(ctx, kernel_build=False):
         report.unlink(missing_ok=True)
         raw_tool = spec['tool']
         tool_path = ctx.device / raw_tool[len('device:'):] if raw_tool.startswith('device:') else ctx.tree / raw_tool
+        env = dict(os.environ, UNIXNU_DEVICE=str(ctx.device), UNIXNU_PAGE_SIZE=str(page_size))
+        # Schema 1 has only a device root. Schema 2 selects an OS per invocation.
+        os_root = getattr(ctx, 'profile_roots', {}).get('os')
+        if os_root is not None:
+            env['UNIXNU_OS_PROFILE'] = str(os_root / 'profile.toml')
+            env['UNIXNU_IPSW_BUILD'] = ctx.board.get('ipsw', {}).get('build', '')
         run([sys.executable, tool_path, '--request', request_path], cwd=ctx.tree,
-            env=dict(os.environ, UNIXNU_DEVICE=str(ctx.device), UNIXNU_PAGE_SIZE=str(page_size), UNIXNU_OS_PROFILE=str(ctx.profile_roots['os'] / 'profile.toml'), UNIXNU_IPSW_BUILD=ctx.board.get('ipsw', {}).get('build', '')),
-            log_file=ctx.logs / 'runtime.log')
+            env=env, log_file=ctx.logs / 'runtime.log')
         if not report.is_file():
             raise Error('runtime builder did not produce generated.json')
         generated = json.loads(report.read_text())

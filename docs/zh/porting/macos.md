@@ -108,9 +108,14 @@ macOS 补丁序列增加的内核参数：
 
 ## 3. 选择 profile {#select}
 
-`--os` 只对当前命令生效。macOS 构建的每条命令都要带上它；只构建 macOS 的板子可以设置
-`board.os_profile`。`macos-27` 解析为 `macos-27.3-26C5035r`，输出目录为
-`out/<device>/macos-27.3-26C5035r/<config>/`。
+`--os` 只对当前命令生效，macOS 构建的每条命令都要带上它。只构建 macOS 的板子可以设置
+`board.os_profile`。`macos-27` 和 `macos-27.3` 都选择 `macos-27.3-26C5035r`。
+板级配置和 ABI 数据已适配 27.3.1 时，可用 `--os macos-27.3.1-26C91` 或简写
+`--os macos-27.3.1`。不同版本分别输出到 `out/<device>/<profile>/<config>/`。
+
+构建 sheng 时，`scripts/prepare-macos-install.py` 也要传入相同的 `--os`。
+首次构建 26C91 需要用该版 OS、SystemOS 和 App 镜像生成根卷策略。
+只有已具备匹配且经过验证的策略时才使用 `--reuse-policies`。升级已有安装时，需另行保留原 Data seed。
 
 ```sh
 ./unixnu defconfig <device>_macos_defconfig -D ../UniXNU-<device> --os macos-27

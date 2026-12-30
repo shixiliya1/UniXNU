@@ -84,7 +84,7 @@ class RootPolicyInputTests(unittest.TestCase):
             with self.assertRaises(Error) as caught:
                 kernel.preflight(ctx)
         self.assertIn('plugin.py', str(caught.exception))
-        self.assertIn('scripts/wifi.py', str(caught.exception))
+        self.assertIn(str(Path('scripts') / 'wifi.py'), str(caught.exception))
 
 
 if __name__ == '__main__':
